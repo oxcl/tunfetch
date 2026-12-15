@@ -10,9 +10,10 @@ wasm-pack build --target bundler "$SCRIPT_DIR"
 
 # in order for the js bindings to work with cloudflare workers they have to be patched
 # https://developers.cloudflare.com/workers/languages/rust/#:~:text=If%20you%20are%20using,to/mylib.js%22%3B
-echo "Patching tunfetch.js for Cloudflare Workers..."
-cat > "$PKG_DIR/tunfetch.js" << 'PATCH'
-/* @ts-self-types="./tunfetch.d.ts" */
+# The patched instantiation lives in tunfetch_wasm_cf.js; the public entry
+# point tunfetch.js is the JS wrapper from js/ which imports it.
+echo "Patching wasm instantiation for Cloudflare Workers..."
+cat > "$PKG_DIR/tunfetch_wasm_cf.js" << 'PATCH'
 import * as imports from "./tunfetch_wasm_bg.js";
 import wkmod from "./tunfetch_wasm_bg.wasm";
 
@@ -20,10 +21,16 @@ const instance = new WebAssembly.Instance(wkmod, {
   "./tunfetch_wasm_bg.js": imports,
 });
 imports.__wbg_set_wasm(instance.exports);
-instance.exports.__wbindgen_start();
+if (typeof instance.exports.__wbindgen_start === "function") {
+  instance.exports.__wbindgen_start();
+}
 
 export * from "./tunfetch_wasm_bg.js";
 PATCH
+
+echo "Installing JS wrapper..."
+cp "$SCRIPT_DIR/js/tunfetch.js" "$PKG_DIR/tunfetch.js"
+cp "$SCRIPT_DIR/js/tunfetch.d.ts" "$PKG_DIR/tunfetch.d.ts"
 
 # Update package.json to use the patched tunfetch.js as entry point
 echo "Updating package.json..."
@@ -43,10 +50,12 @@ cat > "$PKG_DIR/package.json" << 'PKGJSON'
   },
   "files": [
     "tunfetch.js",
+    "tunfetch_wasm_cf.js",
     "tunfetch_wasm_bg.wasm",
     "tunfetch_wasm_bg.js",
     "tunfetch_wasm.d.ts",
-    "tunfetch.d.ts"
+    "tunfetch.d.ts",
+    "snippets/"
   ],
   "main": "tunfetch.js",
   "types": "tunfetch.d.ts",
