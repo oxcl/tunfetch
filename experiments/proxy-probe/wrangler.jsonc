@@ -1,0 +1,11 @@
+{
+  // Experimental worker probing which proxy mechanisms work on Cloudflare Workers.
+  // Secrets (set with `wrangler secret put`): PROBE_TOKEN, PROXY_URL
+  "name": "tunfetch-proxy-probe",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "rules": [{ "type": "Text", "globs": ["**/*.pem"], "fallthrough": true }]
+}
