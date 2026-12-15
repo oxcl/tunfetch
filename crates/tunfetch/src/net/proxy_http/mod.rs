@@ -2,10 +2,10 @@ mod error;
 
 pub use error::HttpTunnelError;
 
-use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::connect::ConnectError;
+use super::host::authority;
 use super::proxy::Proxy;
 use super::tunnel::Tunnel;
 
@@ -44,16 +44,12 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Tunnel for Htt
 impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpTunnel<'a, S> {
     /// Perform the HTTP CONNECT handshake.
     async fn do_connect(&mut self) -> Result<(), HttpTunnelError> {
-        let mut request = format!(
-            "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n",
-            self.target_host, self.target_port, self.target_host, self.target_port,
-        );
+        let authority = authority(&self.target_host, self.target_port);
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
 
         // Add Proxy-Authorization header if credentials are present
-        if let (Some(user), Some(pass)) = (&self.proxy.username, &self.proxy.password) {
-            let credentials = format!("{user}:{pass}");
-            let encoded = base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
-            request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+        if let Some(credentials) = self.proxy.basic_authorization() {
+            request.push_str(&format!("Proxy-Authorization: {credentials}\r\n"));
         }
 
         request.push_str("\r\n");

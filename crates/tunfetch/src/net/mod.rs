@@ -6,6 +6,9 @@ pub mod connect;
 pub mod request;
 pub mod redirect;
 pub mod streaming;
+pub mod host;
+pub mod tls;
+pub mod transport;
 
 #[cfg(test)]
 pub mod test_utils;

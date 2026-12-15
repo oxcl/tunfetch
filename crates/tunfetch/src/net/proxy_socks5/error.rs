@@ -17,6 +17,10 @@ pub enum Socks5Error {
     #[error("SOCKS5 connect failed: code {0}")]
     ConnectFailed(u8),
 
+    /// The target domain name is longer than SOCKS5 allows (255 bytes).
+    #[error("SOCKS5 target host too long: {0} bytes")]
+    HostTooLong(usize),
+
     /// An I/O error occurred.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

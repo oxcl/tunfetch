@@ -34,7 +34,18 @@ web-sys = { version = "0.3.103", features = [
     "ReadableStreamDefaultReader",
 ] }
 tokio = { version = "1", features = ["io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# ring needs the JS-backed getrandom on wasm32-unknown-unknown
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+# rustls references UnixTime::now(), which pki-types only provides on
+# wasm32-unknown-unknown with the `web` feature
+rustls-pki-types = { version = "1", features = ["web"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 futures = "0.3"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto"] }
