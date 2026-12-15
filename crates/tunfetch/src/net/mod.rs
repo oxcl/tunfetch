@@ -1,11 +1,19 @@
+// Connection establishment (sockets, proxy tunnels).
 pub mod proxy;
 pub mod proxy_socks5;
 pub mod proxy_http;
 pub mod tunnel;
 pub mod connect;
-pub mod request;
+
+// Fetch semantics (wasm-independent, natively unit tested).
+pub mod body;
+pub mod connection;
+pub mod decode;
+pub mod fetch;
+pub mod http_url;
 pub mod redirect;
-pub mod streaming;
+pub mod request;
+pub mod rt;
 
 #[cfg(test)]
 pub mod test_utils;
