@@ -1,7 +1,9 @@
 pub mod net;
+mod tls_opts;
 
 use net::request::{build_request, RequestOptions, RedirectMode};
 use net::proxy::Proxy;
+use net::transport::{open_connection, prepare_request, Target, TransportOptions};
 use net::redirect::{is_redirect, extract_redirect_url, should_change_method, detect_loop, RedirectError};
 use net::streaming::create_streaming_response;
 
@@ -11,7 +13,6 @@ use hyper::client::conn::http1;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use wasm_bindgen::prelude::*;
-use worker::Socket;
 
 #[derive(Debug)]
 enum TunfetchError {
@@ -42,10 +43,11 @@ impl From<TunfetchError> for JsValue {
     }
 }
 
-/// Parse the JavaScript options object into RequestOptions and optional Proxy.
-fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, Option<Proxy>), TunfetchError> {
+/// Parse the JavaScript options object into RequestOptions and TransportOptions
+/// (proxy, tls, proxyTls).
+fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, TransportOptions), TunfetchError> {
     let mut request_opts = RequestOptions::new();
-    let mut proxy = None;
+    let mut transport = TransportOptions::default();
 
     if let Some(opts_obj) = js_sys::Object::try_from(opts) {
         // Parse method
@@ -72,7 +74,9 @@ fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, Option<Proxy>), Tunfetc
 
         // Parse body (string or Uint8Array)
         if let Ok(body_js) = js_sys::Reflect::get(opts_obj, &"body".into()) {
-            if let Some(body_str) = body_js.as_string() {
+            if body_js.is_undefined() || body_js.is_null() {
+                // no body
+            } else if let Some(body_str) = body_js.as_string() {
                 request_opts = request_opts.with_body(body_str.into_bytes());
             } else {
                 let body_arr = js_sys::Uint8Array::try_from(body_js)
@@ -85,11 +89,21 @@ fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, Option<Proxy>), Tunfetc
         if let Ok(proxy_js) = js_sys::Reflect::get(opts_obj, &"proxy".into()) {
             if let Some(proxy_str) = proxy_js.as_string() {
                 if !proxy_str.is_empty() {
-                    proxy = Some(
+                    transport.proxy = Some(
                         Proxy::from_url(&proxy_str).map_err(TunfetchError::Proxy)?,
                     );
                 }
             }
+        }
+
+        // Parse tls / proxyTls
+        if let Ok(tls_js) = js_sys::Reflect::get(opts_obj, &"tls".into()) {
+            transport.tls =
+                tls_opts::parse_tls_settings(&tls_js, "tls").map_err(TunfetchError::Js)?;
+        }
+        if let Ok(proxy_tls_js) = js_sys::Reflect::get(opts_obj, &"proxyTls".into()) {
+            transport.proxy_tls = tls_opts::parse_tls_settings(&proxy_tls_js, "proxyTls")
+                .map_err(TunfetchError::Js)?;
         }
 
         // Parse redirect
@@ -107,7 +121,7 @@ fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, Option<Proxy>), Tunfetc
         }
     }
 
-    Ok((request_opts, proxy))
+    Ok((request_opts, transport))
 }
 
 /// Make a single HTTP request and return the response.
@@ -117,7 +131,7 @@ fn parse_opts(opts: &JsValue) -> Result<(RequestOptions, Option<Proxy>), Tunfetc
 async fn make_request(
     url: &str,
     request_opts: &RequestOptions,
-    proxy: &Option<Proxy>,
+    transport: &TransportOptions,
 ) -> Result<(
     u16,
     http::HeaderMap,
@@ -129,38 +143,23 @@ async fn make_request(
         TunfetchError::Js(JsValue::from_str(&e.to_string()))
     })?;
 
-    let target_host = uri
-        .host()
-        .ok_or_else(|| TunfetchError::Js(JsValue::from_str("URL has no host")))?
-        .to_string();
-    let target_port = uri.port_u16().unwrap_or(80);
+    let target = Target::from_uri(&uri).map_err(TunfetchError::Connect)?;
 
     // 2. Build the request
-    let request = build_request(url, request_opts).map_err(TunfetchError::Request)?;
+    let mut request = build_request(url, request_opts).map_err(TunfetchError::Request)?;
 
-    // 3. Determine connection target
-    let (connect_host, connect_port) = if let Some(ref p) = proxy {
-        (p.host.clone(), p.port)
-    } else {
-        (target_host.clone(), target_port)
-    };
-
-    // 4. Open TCP socket
-    let socket = Socket::builder()
-        .connect(&connect_host, connect_port)
-        .map_err(|e| TunfetchError::Js(JsValue::from_str(&e.to_string())))?;
-
-    // 5. Proxy tunnel if needed
-    let socket = if let Some(ref p) = proxy {
-        net::connect::connect_through_proxy(socket, p, target_host, target_port)
-            .await
-            .map_err(TunfetchError::Connect)?
-    } else {
-        socket
-    };
+    // 3-5. Connect (TCP, proxy handshake, TLS) and adapt the request form
+    let connection = open_connection(&target, transport)
+        .await
+        .map_err(TunfetchError::Connect)?;
+    prepare_request(
+        &mut request,
+        connection.request_form,
+        connection.proxy_authorization.as_deref(),
+    );
 
     // 6. Hyper handshake
-    let io = TokioIo::new(socket);
+    let io = TokioIo::new(connection.io);
     let (mut sender, conn) = http1::handshake(io)
         .await
         .map_err(|e| TunfetchError::Hyper(e))?;
@@ -216,7 +215,7 @@ fn build_response_init(status: u16, headers: &http::HeaderMap) -> Result<web_sys
 #[wasm_bindgen]
 pub async fn tunfetch(url: String, opts: JsValue) -> Result<JsValue, JsValue> {
     // 1. Parse options
-    let (request_opts, proxy) = parse_opts(&opts)?;
+    let (request_opts, transport) = parse_opts(&opts)?;
 
     let mut current_url = url.clone();
     let mut current_opts = request_opts;
@@ -228,7 +227,7 @@ pub async fn tunfetch(url: String, opts: JsValue) -> Result<JsValue, JsValue> {
         let (status, headers, body, final_url) = make_request(
             &current_url,
             &current_opts,
-            &proxy,
+            &transport,
         ).await?;
 
         // Check if this is a redirect
