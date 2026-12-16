@@ -1,119 +1,173 @@
-use std::collections::HashMap;
+//! The request as seen by the fetch core, and its HTTP/1.1 serialisation.
 
 use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
 use http_body_util::Full;
 
-/// Parsed request options from JavaScript.
-#[derive(Debug)]
-pub struct RequestOptions {
+use super::connection::RequestForm;
+use super::http_url::{HttpUrl, UrlError};
+
+/// `redirect` mode of a fetch request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectMode {
+    Follow,
+    Manual,
+    Error,
+}
+
+impl RedirectMode {
+    pub fn parse(value: &str) -> Result<Self, RequestError> {
+        match value {
+            "follow" => Ok(RedirectMode::Follow),
+            "manual" => Ok(RedirectMode::Manual),
+            "error" => Ok(RedirectMode::Error),
+            other => Err(RequestError::InvalidRedirect(other.to_string())),
+        }
+    }
+}
+
+/// Errors produced while validating a request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    #[error("{0}")]
+    Url(#[from] UrlError),
+
+    #[error("Invalid HTTP method: {0}")]
+    InvalidMethod(String),
+
+    #[error("Invalid header name: {0}")]
+    InvalidHeaderName(String),
+
+    #[error("Invalid header value for {0}")]
+    InvalidHeaderValue(String),
+
+    #[error("Invalid redirect value: {0}")]
+    InvalidRedirect(String),
+}
+
+/// Headers the core always computes itself; user supplied values are ignored
+/// (Workers `fetch()` ignores them too).
+const CONTROLLED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// A validated fetch request (one hop; redirects derive new ones).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRequest {
     pub method: http::Method,
-    pub headers: HashMap<String, String>,
-    pub body: Option<Vec<u8>>,
+    pub url: HttpUrl,
+    /// Header list in order. Names are lowercase.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub body: Option<Bytes>,
     pub redirect: RedirectMode,
 }
 
-/// Redirect behavior for the request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RedirectMode {
-    /// Follow redirects automatically (default).
-    Follow,
-    /// Return the redirect response without following.
-    Manual,
-}
-
-/// Errors that can occur when building a request.
-#[derive(Debug, thiserror::Error)]
-pub enum RequestError {
-    #[error("invalid HTTP method: {0}")]
-    InvalidMethod(String),
-
-    #[error("invalid URL: {0}")]
-    InvalidUrl(String),
-}
-
-impl RequestOptions {
-    /// Create a new RequestOptions with default values (GET, no body, follow redirects).
-    pub fn new() -> Self {
-        Self {
-            method: http::Method::GET,
-            headers: HashMap::new(),
-            body: None,
-            redirect: RedirectMode::Follow,
-        }
-    }
-
-    /// Set the HTTP method.
-    pub fn with_method(mut self, method: &str) -> Result<Self, RequestError> {
-        self.method = method
-            .parse()
+impl FetchRequest {
+    /// Validate the raw parts coming from the JS layer.
+    ///
+    /// Header values are JS ByteStrings: every char is in 0..=255 and maps to
+    /// one byte (latin-1).
+    pub fn from_parts(
+        url: &str,
+        method: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+        redirect: &str,
+    ) -> Result<Self, RequestError> {
+        let url = HttpUrl::parse(url)?;
+        let method = http::Method::from_bytes(method.as_bytes())
             .map_err(|_| RequestError::InvalidMethod(method.to_string()))?;
-        Ok(self)
+        let headers = headers
+            .into_iter()
+            .map(|(name, value)| parse_header(&name, &value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let redirect = RedirectMode::parse(redirect)?;
+        Ok(FetchRequest { method, url, headers, body: body.map(Bytes::from), redirect })
     }
 
-    /// Add a header.
-    pub fn with_header(mut self, key: &str, value: &str) -> Self {
-        self.headers
-            .insert(key.to_string(), value.to_string());
-        self
+    /// Simple GET request (mainly for tests).
+    pub fn get(url: &str) -> Result<Self, RequestError> {
+        Self::from_parts(url, "GET", Vec::new(), None, "follow")
     }
 
-    /// Set the body.
-    pub fn with_body(mut self, body: Vec<u8>) -> Self {
-        self.body = Some(body);
-        self
+    pub fn header(&self, name: &str) -> Option<&HeaderValue> {
+        self.headers.iter().find(|(n, _)| n.as_str() == name).map(|(_, v)| v)
     }
 
-    /// Set the redirect mode.
-    pub fn with_redirect(mut self, redirect: RedirectMode) -> Self {
-        self.redirect = redirect;
-        self
+    pub fn remove_header(&mut self, name: &str) {
+        self.headers.retain(|(n, _)| n.as_str() != name);
     }
 }
 
-/// Build an http::Request from a URL and RequestOptions.
-pub fn build_request(
-    url: &str,
-    opts: &RequestOptions,
-) -> Result<http::Request<Full<Bytes>>, RequestError> {
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|_| RequestError::InvalidUrl(url.to_string()))?;
+fn parse_header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), RequestError> {
+    let header_name = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| RequestError::InvalidHeaderName(name.to_string()))?;
+    let bytes = latin1_bytes(value).ok_or_else(|| RequestError::InvalidHeaderValue(name.to_string()))?;
+    let header_value = HeaderValue::from_bytes(&bytes)
+        .map_err(|_| RequestError::InvalidHeaderValue(name.to_string()))?;
+    Ok((header_name, header_value))
+}
 
-    let body = opts.body.clone().unwrap_or_default();
-    let request_body = Full::new(Bytes::from(body));
+fn latin1_bytes(s: &str) -> Option<Vec<u8>> {
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
+}
 
-    let mut builder = http::Request::builder().method(&opts.method).uri(&uri);
+/// Decode header bytes as latin-1 (how fetch exposes non-ASCII header bytes).
+pub fn latin1_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
 
-    // Add all headers from options
-    for (key, value) in &opts.headers {
-        builder = builder.header(key.as_str(), value.as_str());
-    }
+/// Serialise a request hop for hyper.
+///
+/// `form` selects origin-form vs absolute-form request target;
+/// `proxy_authorization` adds a `Proxy-Authorization` header (absolute-form
+/// requests through an authenticating HTTP proxy).
+pub fn build_http_request(
+    req: &FetchRequest,
+    form: RequestForm,
+    proxy_authorization: Option<&str>,
+) -> Result<http::Request<Full<Bytes>>, http::Error> {
+    let target = match form {
+        RequestForm::Origin => req.url.origin_form(),
+        RequestForm::Absolute => req.url.absolute_form(),
+    };
 
-    // Set Host header if not already set
-    if !opts.headers.contains_key("host") {
-        if let Some(host) = uri.host() {
-            // Include port in Host header if it's non-default
-            let host_str = match uri.port_u16() {
-                Some(port) => {
-                    let default_port = match uri.scheme_str() {
-                        Some("https") => 443,
-                        _ => 80, // HTTP default
-                    };
-                    if port == default_port {
-                        host.to_string()
-                    } else {
-                        format!("{host}:{port}")
-                    }
-                }
-                None => host.to_string(),
-            };
-            builder = builder.header("Host", &host_str);
+    let mut builder = http::Request::builder()
+        .method(req.method.clone())
+        .uri(target)
+        .header(http::header::HOST, req.url.host_header());
+
+    for (name, value) in &req.headers {
+        if CONTROLLED_HEADERS.contains(&name.as_str()) {
+            continue;
         }
+        if proxy_authorization.is_some() && name == http::header::PROXY_AUTHORIZATION {
+            continue;
+        }
+        builder = builder.header(name, value);
     }
 
-    builder
-        .body(request_body)
-        .map_err(|_| RequestError::InvalidUrl(url.to_string()))
+    if let Some(credentials) = proxy_authorization {
+        builder = builder.header(http::header::PROXY_AUTHORIZATION, credentials);
+    }
+
+    // Like workerd: `Content-Length` is always sent, except for body-less
+    // GET/HEAD requests (hyper alone would omit `Content-Length: 0`).
+    let body = req.body.clone().unwrap_or_default();
+    let bodiless_get = body.is_empty() && (req.method == http::Method::GET || req.method == http::Method::HEAD);
+    if !bodiless_get {
+        builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+    }
+
+    builder.body(Full::new(body))
 }
 
 #[cfg(test)]
@@ -121,154 +175,181 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
 
-    // -----------------------------------------------------------------------
-    // Default request
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn default_request_is_get() {
-        let opts = RequestOptions::new();
-        assert_eq!(opts.method, http::Method::GET);
-        assert!(opts.headers.is_empty());
-        assert!(opts.body.is_none());
-        assert_eq!(opts.redirect, RedirectMode::Follow);
+    fn req(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> FetchRequest {
+        FetchRequest::from_parts(
+            url,
+            method,
+            headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body.map(|b| b.to_vec()),
+            "follow",
+        )
+        .unwrap()
     }
 
-    // -----------------------------------------------------------------------
-    // Method parsing
-    // -----------------------------------------------------------------------
+    fn header<'a>(r: &'a http::Request<Full<Bytes>>, name: &str) -> Vec<&'a str> {
+        r.headers().get_all(name).iter().map(|v| v.to_str().unwrap()).collect()
+    }
+
+    fn body_of(r: http::Request<Full<Bytes>>) -> Bytes {
+        futures::executor::block_on(r.into_body().collect()).unwrap().to_bytes()
+    }
+
+    // --- from_parts validation -------------------------------------------
 
     #[test]
-    fn parse_standard_methods() {
-        let methods = &[
-            ("GET", http::Method::GET),
-            ("POST", http::Method::POST),
-            ("PUT", http::Method::PUT),
-            ("DELETE", http::Method::DELETE),
-            ("PATCH", http::Method::PATCH),
-        ];
-
-        for (method_str, expected) in methods {
-            let opts = RequestOptions::new().with_method(method_str).unwrap();
-            assert_eq!(opts.method, *expected, "Failed for method: {method_str}");
-        }
+    fn from_parts_accepts_valid_request() {
+        let r = req("http://a.com/x", "DELETE", &[("authorization", "Basic abc")], None);
+        assert_eq!(r.method, http::Method::DELETE);
+        assert_eq!(r.header("authorization").unwrap(), "Basic abc");
+        assert!(r.body.is_none());
+        assert_eq!(r.redirect, RedirectMode::Follow);
     }
 
     #[test]
-    fn accept_custom_method() {
-        // http::Method accepts any string (HTTP allows custom methods)
-        let opts = RequestOptions::new().with_method("NOTVALID").unwrap();
-        assert_eq!(opts.method, "NOTVALID");
-    }
-
-    // -----------------------------------------------------------------------
-    // Headers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn add_single_header() {
-        let opts = RequestOptions::new()
-            .with_header("Content-Type", "application/json");
-        assert_eq!(
-            opts.headers.get("Content-Type").unwrap(),
-            "application/json"
-        );
+    fn from_parts_without_body_and_with_headers_is_fine() {
+        // Regression: a request with headers but no body used to make the
+        // binding read `.length` of `undefined` and hang forever.
+        let r = req("http://a.com/", "GET", &[("x-a", "1"), ("cookie", "c=1")], None);
+        assert_eq!(r.headers.len(), 2);
+        assert!(r.body.is_none());
     }
 
     #[test]
-    fn add_multiple_headers() {
-        let opts = RequestOptions::new()
-            .with_header("Content-Type", "application/json")
-            .with_header("Authorization", "Bearer token123");
-        assert_eq!(opts.headers.len(), 2);
-        assert_eq!(
-            opts.headers.get("Authorization").unwrap(),
-            "Bearer token123"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Body
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn with_body() {
-        let body = b"hello world".to_vec();
-        let opts = RequestOptions::new().with_body(body.clone());
-        assert_eq!(opts.body, Some(body));
-    }
-
-    // -----------------------------------------------------------------------
-    // Build request
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn build_simple_get() {
-        let opts = RequestOptions::new();
-        let req = build_request("http://example.com/path", &opts).unwrap();
-        assert_eq!(*req.method(), http::Method::GET);
-        assert_eq!(*req.uri(), "http://example.com/path");
-        assert_eq!(
-            req.headers().get("Host").unwrap().to_str().unwrap(),
-            "example.com"
-        );
-        // Body is an empty Full<Bytes>
-        let body = req.into_body();
-        let collected = futures::executor::block_on(body.collect()).unwrap();
-        assert!(collected.to_bytes().is_empty());
+    fn from_parts_rejects_invalid_method() {
+        let err = FetchRequest::from_parts("http://a.com/", "GE T", vec![], None, "follow").unwrap_err();
+        assert!(matches!(err, RequestError::InvalidMethod(_)));
     }
 
     #[test]
-    fn build_post_with_body() {
-        let opts = RequestOptions::new()
-            .with_method("POST")
-            .unwrap()
-            .with_header("Content-Type", "application/json")
-            .with_body(b"{\"key\":\"value\"}".to_vec());
-
-        let req = build_request("http://example.com/api", &opts).unwrap();
-        assert_eq!(*req.method(), http::Method::POST);
-        assert_eq!(
-            req.headers().get("Content-Type").unwrap().to_str().unwrap(),
-            "application/json"
-        );
-        // Body contains the expected bytes
-        let body = req.into_body();
-        let collected = futures::executor::block_on(body.collect()).unwrap();
-        assert_eq!(&collected.to_bytes()[..], b"{\"key\":\"value\"}");
+    fn from_parts_rejects_non_http_url() {
+        let err = FetchRequest::from_parts("ftp://a.com/", "GET", vec![], None, "follow").unwrap_err();
+        assert_eq!(err.to_string(), "Fetch API cannot load: ftp://a.com/");
     }
 
     #[test]
-    fn build_request_with_custom_host() {
-        let opts = RequestOptions::new().with_header("Host", "custom.host.com");
-        let req = build_request("http://example.com/path", &opts).unwrap();
-        assert_eq!(
-            req.headers().get("Host").unwrap().to_str().unwrap(),
-            "custom.host.com"
-        );
+    fn from_parts_rejects_invalid_header_name() {
+        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("bad name".into(), "v".into())], None, "follow")
+            .unwrap_err();
+        assert!(matches!(err, RequestError::InvalidHeaderName(_)));
     }
 
     #[test]
-    fn build_request_with_port() {
-        let opts = RequestOptions::new();
-        let req = build_request("http://localhost:8080/path", &opts).unwrap();
-        assert_eq!(
-            req.headers().get("Host").unwrap().to_str().unwrap(),
-            "localhost:8080"
-        );
+    fn from_parts_rejects_header_value_with_newline() {
+        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("x".into(), "a\r\nb".into())], None, "follow")
+            .unwrap_err();
+        assert!(matches!(err, RequestError::InvalidHeaderValue(_)));
     }
 
     #[test]
-    fn build_request_with_query() {
-        let opts = RequestOptions::new();
-        let req = build_request("http://example.com/path?foo=bar&baz=qux", &opts).unwrap();
-        assert_eq!(*req.uri(), "http://example.com/path?foo=bar&baz=qux");
+    fn from_parts_maps_latin1_header_values_to_bytes() {
+        let r = req("http://a.com/", "GET", &[("x", "caf\u{e9}")], None);
+        assert_eq!(r.header("x").unwrap().as_bytes(), b"caf\xe9");
     }
 
     #[test]
-    fn reject_invalid_url() {
-        let opts = RequestOptions::new();
-        let err = build_request("not a valid url", &opts).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidUrl(_)));
+    fn redirect_modes() {
+        assert_eq!(RedirectMode::parse("follow").unwrap(), RedirectMode::Follow);
+        assert_eq!(RedirectMode::parse("manual").unwrap(), RedirectMode::Manual);
+        assert_eq!(RedirectMode::parse("error").unwrap(), RedirectMode::Error);
+        assert!(RedirectMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn latin1_round_trip() {
+        assert_eq!(latin1_string(b"caf\xe9"), "caf\u{e9}");
+    }
+
+    // --- build_http_request ----------------------------------------------
+
+    #[test]
+    fn origin_form_target_and_host() {
+        let r = build_http_request(&req("http://a.com:8080/p?q=1#f", "GET", &[], None), RequestForm::Origin, None).unwrap();
+        assert_eq!(r.uri().to_string(), "/p?q=1");
+        assert_eq!(header(&r, "host"), ["a.com:8080"]);
+        assert!(body_of(r).is_empty());
+    }
+
+    #[test]
+    fn absolute_form_target() {
+        let r = build_http_request(&req("http://a.com/p?q=1", "GET", &[], None), RequestForm::Absolute, None).unwrap();
+        assert_eq!(r.uri().to_string(), "http://a.com/p?q=1");
+        assert_eq!(header(&r, "host"), ["a.com"]);
+    }
+
+    #[test]
+    fn ipv6_host_header() {
+        let r = build_http_request(&req("http://[::1]:9/", "GET", &[], None), RequestForm::Origin, None).unwrap();
+        assert_eq!(header(&r, "host"), ["[::1]:9"]);
+    }
+
+    #[test]
+    fn proxy_authorization_added_and_overrides_user_value() {
+        let r = build_http_request(
+            &req("http://a.com/", "GET", &[("proxy-authorization", "user")], None),
+            RequestForm::Absolute,
+            Some("Basic dXNlcjpwYXNz"),
+        )
+        .unwrap();
+        assert_eq!(header(&r, "proxy-authorization"), ["Basic dXNlcjpwYXNz"]);
+    }
+
+    #[test]
+    fn user_headers_preserved_including_repeats() {
+        let r = build_http_request(
+            &req("http://a.com/", "GET", &[("authorization", "Bearer t"), ("x-a", "1"), ("x-a", "2")], None),
+            RequestForm::Origin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(header(&r, "authorization"), ["Bearer t"]);
+        assert_eq!(header(&r, "x-a"), ["1", "2"]);
+    }
+
+    #[test]
+    fn controlled_headers_are_ignored() {
+        let r = build_http_request(
+            &req(
+                "http://a.com/",
+                "PUT",
+                &[("host", "evil.com"), ("content-length", "99"), ("connection", "keep-alive"), ("transfer-encoding", "chunked")],
+                Some(b"abc"),
+            ),
+            RequestForm::Origin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(header(&r, "host"), ["a.com"]);
+        assert_eq!(header(&r, "content-length"), ["3"]);
+        assert!(header(&r, "connection").is_empty());
+        assert!(header(&r, "transfer-encoding").is_empty());
+        assert_eq!(&body_of(r)[..], b"abc");
+    }
+
+    #[test]
+    fn content_length_rules() {
+        let cl = |method: &str, body: Option<&[u8]>| {
+            let r = build_http_request(&req("http://a.com/", method, &[], body), RequestForm::Origin, None).unwrap();
+            header(&r, "content-length").into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        assert!(cl("GET", None).is_empty());
+        assert!(cl("HEAD", None).is_empty());
+        assert_eq!(cl("DELETE", None), ["0"]);
+        assert_eq!(cl("POST", None), ["0"]);
+        assert_eq!(cl("OPTIONS", None), ["0"]);
+        assert_eq!(cl("PATCH", Some(b"")), ["0"]);
+        assert_eq!(cl("PUT", Some(b"abc")), ["3"]);
+    }
+
+    #[test]
+    fn body_and_method_carried() {
+        let r = build_http_request(
+            &req("http://a.com/api", "POST", &[("content-type", "application/json")], Some(b"{\"k\":1}")),
+            RequestForm::Origin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r.method(), http::Method::POST);
+        assert_eq!(header(&r, "content-type"), ["application/json"]);
+        assert_eq!(&body_of(r)[..], b"{\"k\":1}");
     }
 }

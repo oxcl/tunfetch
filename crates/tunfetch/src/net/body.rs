@@ -1,0 +1,334 @@
+//! Response body streaming, abort signalling and connection lifetime.
+//!
+//! * [`Abort`] is a cloneable, wasm-independent abort signal (the binding layer
+//!   fires it from a JS `AbortSignal`).
+//! * [`ConnectionGuard`] keeps a connection's background task alive; dropping
+//!   it tears the connection down (which closes the socket).
+//! * [`ResponseBody`] streams (and decodes) a response body. It owns the
+//!   guard, so cancelling/dropping the body closes the connection, and it
+//!   fails with [`BodyError::Aborted`] once the abort signal fires.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use futures_channel::oneshot;
+use futures_util::future::{FutureExt, Shared};
+use futures_util::Stream;
+use http_body::Body;
+
+use super::decode::{ContentDecoder, DecodeError};
+
+// ---------------------------------------------------------------------------
+// Abort
+// ---------------------------------------------------------------------------
+
+/// Fires the associated [`Abort`] signal.
+pub struct AbortTrigger(oneshot::Sender<()>);
+
+impl AbortTrigger {
+    pub fn fire(self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Cloneable abort signal. Never fires if its trigger is dropped unfired.
+#[derive(Clone)]
+pub struct Abort(Shared<oneshot::Receiver<()>>);
+
+impl Abort {
+    pub fn new() -> (AbortTrigger, Abort) {
+        let (tx, rx) = oneshot::channel();
+        (AbortTrigger(tx), Abort(rx.shared()))
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        matches!(self.0.clone().now_or_never(), Some(Ok(())))
+    }
+
+    /// Resolves once the signal fires (pending forever otherwise).
+    pub fn fired(&self) -> impl Future<Output = ()> + 'static {
+        let rx = self.0.clone();
+        async move {
+            if rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Error returned when an operation was aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Aborted;
+
+/// Run `future` unless/until `abort` fires (dropping the future on abort).
+pub async fn abortable<F: Future>(future: F, abort: Option<&Abort>) -> Result<F::Output, Aborted> {
+    let Some(abort) = abort else {
+        return Ok(future.await);
+    };
+    if abort.is_aborted() {
+        return Err(Aborted);
+    }
+    let future = std::pin::pin!(future);
+    let fired = std::pin::pin!(abort.fired());
+    match futures_util::future::select(future, fired).await {
+        futures_util::future::Either::Left((output, _)) => Ok(output),
+        futures_util::future::Either::Right(((), _)) => Err(Aborted),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection guard
+// ---------------------------------------------------------------------------
+
+/// Keeps a connection open while alive; see [`connection_guard`].
+#[derive(Debug)]
+pub struct ConnectionGuard(#[allow(dead_code)] oneshot::Sender<()>);
+
+/// Create a guard and a future that resolves when the guard is dropped.
+pub fn connection_guard() -> (ConnectionGuard, impl Future<Output = ()> + 'static) {
+    let (tx, rx) = oneshot::channel::<()>();
+    (ConnectionGuard(tx), rx.map(|_| ()))
+}
+
+// ---------------------------------------------------------------------------
+// Response body
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BodyError {
+    #[error("The operation was aborted")]
+    Aborted,
+
+    #[error("Network connection lost: {0}")]
+    Transport(String),
+
+    #[error("{0}")]
+    Decode(#[from] DecodeError),
+}
+
+/// Streaming response body: yields decoded chunks, owns the connection.
+pub struct ResponseBody<B> {
+    inner: Option<B>,
+    decoder: Option<ContentDecoder>,
+    guard: Option<ConnectionGuard>,
+    abort: Option<Pin<Box<dyn Future<Output = ()>>>>,
+}
+
+impl<B> ResponseBody<B> {
+    pub fn new(
+        inner: B,
+        decoder: Option<ContentDecoder>,
+        guard: Option<ConnectionGuard>,
+        abort: Option<&Abort>,
+    ) -> Self {
+        ResponseBody {
+            inner: Some(inner),
+            decoder,
+            guard,
+            abort: abort.map(|a| Box::pin(a.fired()) as Pin<Box<dyn Future<Output = ()>>>),
+        }
+    }
+
+    /// Drop the underlying body and connection.
+    fn release(&mut self) {
+        self.inner = None;
+        self.guard = None;
+        self.abort = None;
+        self.decoder = None;
+    }
+
+    fn fail(&mut self, err: BodyError) -> Poll<Option<Result<Bytes, BodyError>>> {
+        self.release();
+        Poll::Ready(Some(Err(err)))
+    }
+}
+
+impl<B> Stream for ResponseBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    type Item = Result<Bytes, BodyError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        if let Some(abort) = this.abort.as_mut() {
+            if abort.as_mut().poll(cx).is_ready() {
+                return this.fail(BodyError::Aborted);
+            }
+        }
+
+        loop {
+            let Some(inner) = this.inner.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match Pin::new(inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Err(e))) => return this.fail(BodyError::Transport(e.to_string())),
+                Poll::Ready(Some(Ok(frame))) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue; // trailers
+                    };
+                    let chunk = match this.decoder.as_mut() {
+                        Some(decoder) => match decoder.decode(&data) {
+                            Ok(chunk) => chunk,
+                            Err(e) => return this.fail(e.into()),
+                        },
+                        None => data,
+                    };
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+                }
+                Poll::Ready(None) => {
+                    let rest = match this.decoder.as_mut().map(|d| d.finish()) {
+                        Some(Err(e)) => return this.fail(e.into()),
+                        Some(Ok(rest)) => rest,
+                        None => Bytes::new(),
+                    };
+                    this.release();
+                    if rest.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                    return Poll::Ready(Some(Ok(rest)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::decode::tests::gzip;
+    use futures_util::StreamExt;
+    use http_body_util::StreamBody;
+
+    type TestBody = StreamBody<futures_util::stream::Iter<std::vec::IntoIter<Result<http_body::Frame<Bytes>, String>>>>;
+
+    fn body(chunks: Vec<Result<&[u8], &str>>) -> TestBody {
+        let frames: Vec<Result<http_body::Frame<Bytes>, String>> = chunks
+            .into_iter()
+            .map(|c| c.map(|b| http_body::Frame::data(Bytes::copy_from_slice(b))).map_err(|e| e.to_string()))
+            .collect();
+        StreamBody::new(futures_util::stream::iter(frames))
+    }
+
+    async fn collect<B>(mut b: ResponseBody<B>) -> Result<Vec<u8>, BodyError>
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Display,
+    {
+        let mut out = Vec::new();
+        while let Some(chunk) = b.next().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn passes_chunks_through() {
+        let b = ResponseBody::new(body(vec![Ok(b"ab"), Ok(b""), Ok(b"cd")]), None, None, None);
+        assert_eq!(collect(b).await.unwrap(), b"abcd");
+    }
+
+    #[tokio::test]
+    async fn yields_chunks_separately() {
+        let mut b = ResponseBody::new(body(vec![Ok(b"ab"), Ok(b"cd")]), None, None, None);
+        assert_eq!(&b.next().await.unwrap().unwrap()[..], b"ab");
+        assert_eq!(&b.next().await.unwrap().unwrap()[..], b"cd");
+        assert!(b.next().await.is_none());
+        assert!(b.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn decodes_gzip_across_chunks() {
+        let compressed = gzip(b"hello decoded world");
+        let (a, rest) = compressed.split_at(5);
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(a), Ok(rest)]), decoder, None, None);
+        assert_eq!(collect(b).await.unwrap(), b"hello decoded world");
+    }
+
+    #[tokio::test]
+    async fn decode_error_fails_stream() {
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(b"garbage garbage garbage")]), decoder, None, None);
+        assert!(matches!(collect(b).await, Err(BodyError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn transport_error_fails_stream_and_releases_connection() {
+        let (guard, dropped) = connection_guard();
+        let mut b = ResponseBody::new(body(vec![Ok(b"a"), Err("reset")]), None, Some(guard), None);
+        assert!(b.next().await.unwrap().is_ok());
+        assert!(matches!(b.next().await, Some(Err(BodyError::Transport(_)))));
+        dropped.await; // guard released
+        assert!(b.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn end_of_body_releases_connection() {
+        let (guard, dropped) = connection_guard();
+        let mut b = ResponseBody::new(body(vec![Ok(b"a")]), None, Some(guard), None);
+        while b.next().await.is_some() {}
+        dropped.await;
+    }
+
+    #[tokio::test]
+    async fn dropping_body_releases_connection() {
+        let (guard, dropped) = connection_guard();
+        let b = ResponseBody::new(body(vec![Ok(b"a")]), None, Some(guard), None);
+        drop(b);
+        dropped.await;
+    }
+
+    #[tokio::test]
+    async fn abort_fails_stream_and_releases_connection() {
+        let (guard, dropped) = connection_guard();
+        let (trigger, abort) = Abort::new();
+        let mut b = ResponseBody::new(body(vec![Ok(b"a"), Ok(b"b")]), None, Some(guard), Some(&abort));
+        assert!(b.next().await.unwrap().is_ok());
+        trigger.fire();
+        assert_eq!(b.next().await, Some(Err(BodyError::Aborted)));
+        dropped.await;
+        assert!(b.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn abortable_returns_output_when_not_aborted() {
+        let (_trigger, abort) = Abort::new();
+        assert_eq!(abortable(async { 5 }, Some(&abort)).await, Ok(5));
+        assert_eq!(abortable(async { 6 }, None).await, Ok(6));
+    }
+
+    #[tokio::test]
+    async fn abortable_pre_aborted() {
+        let (trigger, abort) = Abort::new();
+        trigger.fire();
+        assert!(abort.is_aborted());
+        assert_eq!(abortable(async { 5 }, Some(&abort)).await, Err(Aborted));
+    }
+
+    #[tokio::test]
+    async fn abortable_aborts_pending_future() {
+        let (trigger, abort) = Abort::new();
+        let pending = std::future::pending::<u8>();
+        let (result, ()) = tokio::join!(abortable(pending, Some(&abort)), async move {
+            tokio::task::yield_now().await;
+            trigger.fire();
+        });
+        assert_eq!(result, Err(Aborted));
+    }
+
+    #[tokio::test]
+    async fn dropped_trigger_never_aborts() {
+        let (trigger, abort) = Abort::new();
+        drop(trigger);
+        assert!(!abort.is_aborted());
+        assert_eq!(abortable(async { 1 }, Some(&abort)).await, Ok(1));
+    }
+}

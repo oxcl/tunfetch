@@ -1,255 +1,302 @@
+//! Fetch-spec redirect handling ("HTTP-redirect fetch"), checked against the
+//! behaviour of Workers `fetch()` in workerd.
+
 use http::StatusCode;
 
-/// Maximum number of redirects to follow before giving up.
-const MAX_REDIRECTS: usize = 20;
+use super::http_url::UrlError;
+use super::request::{FetchRequest, RedirectMode};
 
-/// Errors that can occur during redirect handling.
-#[derive(Debug, thiserror::Error)]
+/// Maximum number of redirects that are followed; the next one is an error.
+pub const MAX_REDIRECTS: u32 = 20;
+
+/// Request-body headers removed when a redirect turns the request into a GET.
+const REQUEST_BODY_HEADERS: &[&str] = &[
+    "content-encoding",
+    "content-language",
+    "content-location",
+    "content-type",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RedirectError {
-    /// Too many redirects (exceeded MAX_REDIRECTS).
-    #[error("too many redirects")]
+    #[error("Too many redirects.")]
     TooManyRedirects,
 
-    /// Missing Location header in redirect response.
-    #[error("missing Location header")]
-    MissingLocation,
+    #[error("Invalid Location header; unable to follow redirect.")]
+    InvalidLocation,
 
-    /// Invalid Location header URL.
-    #[error("invalid redirect URL: {0}")]
-    InvalidLocation(String),
+    #[error("Fetch API cannot load: {0}")]
+    UnsupportedScheme(String),
 
-    /// Redirect loop detected (same URL visited twice).
-    #[error("redirect loop detected")]
-    LoopDetected,
+    #[error("Unexpected redirect (redirect mode is \"error\").")]
+    RedirectNotAllowed,
 }
 
-/// Check if a status code indicates a redirect.
-pub fn is_redirect(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY      // 301
-            | StatusCode::FOUND             // 302
-            | StatusCode::SEE_OTHER         // 303
-            | StatusCode::TEMPORARY_REDIRECT // 307
-            | StatusCode::PERMANENT_REDIRECT // 308
-    )
+/// What to do with a response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedirectAction {
+    /// Hand this response to the caller.
+    Return,
+    /// Discard this response and perform the given request.
+    Follow(FetchRequest),
 }
 
-/// Extract the redirect URL from the Location header.
-///
-/// Handles both absolute and relative URLs.
-pub fn extract_redirect_url(
-    location: &str,
-    base_url: &str,
-) -> Result<String, RedirectError> {
-    let location = location.trim();
+pub fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
 
-    if location.is_empty() {
-        return Err(RedirectError::MissingLocation);
+/// Decide how to proceed after receiving `status` (with `location`, the raw
+/// Location header if any) for `req`. `redirects_followed` counts redirects
+/// already followed for this fetch.
+pub fn next_action(
+    req: &FetchRequest,
+    status: StatusCode,
+    location: Option<&str>,
+    redirects_followed: u32,
+) -> Result<RedirectAction, RedirectError> {
+    if !is_redirect_status(status) {
+        return Ok(RedirectAction::Return);
+    }
+    match req.redirect {
+        RedirectMode::Manual => return Ok(RedirectAction::Return),
+        RedirectMode::Error => return Err(RedirectError::RedirectNotAllowed),
+        RedirectMode::Follow => {}
     }
 
-    // If location starts with http:// or https://, it's absolute
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return Ok(location.to_string());
+    // Like workerd: a redirect without (or with an empty) Location is
+    // returned to the caller as-is.
+    let location = match location.map(str::trim) {
+        Some(loc) if !loc.is_empty() => loc,
+        _ => return Ok(RedirectAction::Return),
+    };
+
+    let next_url = req.url.resolve(location).map_err(|e| match e {
+        UrlError::Invalid(_) => RedirectError::InvalidLocation,
+        UrlError::UnsupportedScheme(url) => RedirectError::UnsupportedScheme(url),
+    })?;
+
+    if redirects_followed >= MAX_REDIRECTS {
+        return Err(RedirectError::TooManyRedirects);
     }
 
-    // Relative URL - resolve against base
-    if let Some(base) = base_url.rfind('/') {
-        let base = &base_url[..=base];
+    let mut next = req.clone();
 
-        // Handle protocol-relative URLs like "//example.com/path"
-        if location.starts_with("//") {
-            let scheme = if base_url.starts_with("https://") {
-                "https:"
-            } else {
-                "http:"
-            };
-            return Ok(format!("{scheme}{location}"));
+    let code = status.as_u16();
+    let to_get = ((code == 301 || code == 302) && req.method == http::Method::POST)
+        || (code == 303 && req.method != http::Method::GET && req.method != http::Method::HEAD);
+    if to_get {
+        next.method = http::Method::GET;
+        next.body = None;
+        for name in REQUEST_BODY_HEADERS {
+            next.remove_header(name);
         }
-
-        // Handle relative paths
-        if location.starts_with('/') {
-            // Absolute path - use scheme + host from base
-            if let Some(scheme_end) = base_url.find("://") {
-                let scheme = &base_url[..scheme_end + 3];
-                let rest = &base_url[scheme_end + 3..];
-                if let Some(authority_end) = rest.find('/') {
-                    let authority = &rest[..authority_end];
-                    return Ok(format!("{scheme}{authority}{location}"));
-                }
-                return Ok(format!("{scheme}{rest}{location}"));
-            }
-        }
-
-        // Relative path - append to base
-        return Ok(format!("{base}{location}"));
     }
 
-    Err(RedirectError::InvalidLocation(location.to_string()))
-}
-
-/// Determine if we should change the method after a redirect.
-///
-/// For 303 (See Other), change POST/PUT/PATCH to GET.
-/// For 307/308, preserve the method.
-pub fn should_change_method(status: StatusCode, method: &http::Method) -> bool {
-    if status == StatusCode::SEE_OTHER {
-        return matches!(
-            method,
-            &http::Method::POST | &http::Method::PUT | &http::Method::PATCH
-        );
+    if !req.url.same_origin(&next_url) {
+        next.remove_header("authorization");
     }
-    false
-}
 
-/// Check if a redirect URL has been visited (loop detection).
-pub fn detect_loop(visited: &[String], current: &str) -> bool {
-    visited.iter().any(|v| v == current)
+    next.url = next_url;
+    Ok(RedirectAction::Follow(next))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // -----------------------------------------------------------------------
-    // is_redirect
-    // -----------------------------------------------------------------------
+    fn req(method: &str, url: &str, body: Option<&[u8]>, redirect: &str) -> FetchRequest {
+        FetchRequest::from_parts(
+            url,
+            method,
+            vec![
+                ("authorization".into(), "secret".into()),
+                ("cookie".into(), "c=1".into()),
+                ("content-type".into(), "text/plain".into()),
+                ("content-language".into(), "en".into()),
+                ("x-keep".into(), "1".into()),
+            ],
+            body.map(|b| b.to_vec()),
+            redirect,
+        )
+        .unwrap()
+    }
 
-    #[test]
-    fn identify_redirect_status_codes() {
-        assert!(is_redirect(StatusCode::MOVED_PERMANENTLY));
-        assert!(is_redirect(StatusCode::FOUND));
-        assert!(is_redirect(StatusCode::SEE_OTHER));
-        assert!(is_redirect(StatusCode::TEMPORARY_REDIRECT));
-        assert!(is_redirect(StatusCode::PERMANENT_REDIRECT));
+    fn follow(r: &FetchRequest, code: u16, loc: &str) -> FetchRequest {
+        match next_action(r, StatusCode::from_u16(code).unwrap(), Some(loc), 0).unwrap() {
+            RedirectAction::Follow(next) => next,
+            other => panic!("expected follow, got {other:?}"),
+        }
+    }
+
+    fn names(r: &FetchRequest) -> Vec<&str> {
+        r.headers.iter().map(|(n, _)| n.as_str()).collect()
     }
 
     #[test]
-    fn non_redirect_status_codes() {
-        assert!(!is_redirect(StatusCode::OK));
-        assert!(!is_redirect(StatusCode::NOT_FOUND));
-        assert!(!is_redirect(StatusCode::INTERNAL_SERVER_ERROR));
-    }
-
-    // -----------------------------------------------------------------------
-    // extract_redirect_url
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn absolute_url() {
-        let url = extract_redirect_url("https://example.com/new", "http://old.com/").unwrap();
-        assert_eq!(url, "https://example.com/new");
+    fn redirect_statuses() {
+        for code in [301, 302, 303, 307, 308] {
+            assert!(is_redirect_status(StatusCode::from_u16(code).unwrap()));
+        }
+        for code in [200, 300, 304, 305, 306, 404] {
+            assert!(!is_redirect_status(StatusCode::from_u16(code).unwrap()));
+        }
     }
 
     #[test]
-    fn relative_path() {
-        let url = extract_redirect_url("/new/path", "http://example.com/old/path").unwrap();
-        assert_eq!(url, "http://example.com/new/path");
+    fn non_redirect_is_returned() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert_eq!(next_action(&r, StatusCode::OK, None, 0).unwrap(), RedirectAction::Return);
+        assert_eq!(
+            next_action(&r, StatusCode::MULTIPLE_CHOICES, Some("/x"), 0).unwrap(),
+            RedirectAction::Return
+        );
     }
 
     #[test]
-    fn relative_path_no_trailing_slash() {
-        let url = extract_redirect_url("/new", "http://example.com/old").unwrap();
-        assert_eq!(url, "http://example.com/new");
+    fn manual_returns_redirect_response() {
+        let r = req("GET", "http://a.com/", None, "manual");
+        assert_eq!(next_action(&r, StatusCode::FOUND, Some("/x"), 0).unwrap(), RedirectAction::Return);
     }
 
     #[test]
-    fn protocol_relative_url() {
-        let url = extract_redirect_url("//cdn.example.com/path", "http://example.com/").unwrap();
-        assert_eq!(url, "http://cdn.example.com/path");
+    fn error_mode_rejects_any_redirect() {
+        let r = req("GET", "http://a.com/", None, "error");
+        assert_eq!(
+            next_action(&r, StatusCode::FOUND, Some("/x"), 0).unwrap_err(),
+            RedirectError::RedirectNotAllowed
+        );
+        assert_eq!(
+            next_action(&r, StatusCode::FOUND, None, 0).unwrap_err(),
+            RedirectError::RedirectNotAllowed
+        );
+        assert_eq!(next_action(&r, StatusCode::OK, None, 0).unwrap(), RedirectAction::Return);
     }
 
     #[test]
-    fn protocol_relative_url_https() {
-        let url = extract_redirect_url("//cdn.example.com/path", "https://example.com/").unwrap();
-        assert_eq!(url, "https://cdn.example.com/path");
+    fn missing_or_empty_location_returns_response() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert_eq!(next_action(&r, StatusCode::FOUND, None, 0).unwrap(), RedirectAction::Return);
+        assert_eq!(next_action(&r, StatusCode::FOUND, Some(""), 0).unwrap(), RedirectAction::Return);
+        assert_eq!(next_action(&r, StatusCode::FOUND, Some("  "), 0).unwrap(), RedirectAction::Return);
     }
 
     #[test]
-    fn missing_location_returns_error() {
-        let err = extract_redirect_url("", "http://example.com/").unwrap_err();
-        assert!(matches!(err, RedirectError::MissingLocation));
+    fn relative_location_resolved_against_current_url() {
+        let r = req("GET", "http://a.com/a/b?q", None, "follow");
+        assert_eq!(follow(&r, 302, "c").url.as_str(), "http://a.com/a/c");
+        assert_eq!(follow(&r, 302, "/x?y=1").url.as_str(), "http://a.com/x?y=1");
     }
 
     #[test]
-    fn empty_location_returns_error() {
-        let err = extract_redirect_url("  ", "http://example.com/").unwrap_err();
-        assert!(matches!(err, RedirectError::MissingLocation));
-    }
-
-    // -----------------------------------------------------------------------
-    // should_change_method
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn change_method_for_303_post() {
-        assert!(should_change_method(StatusCode::SEE_OTHER, &http::Method::POST));
+    fn scheme_switch_allowed() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert_eq!(follow(&r, 301, "https://a.com/s").url.as_str(), "https://a.com/s");
+        let r = req("GET", "https://a.com/", None, "follow");
+        assert_eq!(follow(&r, 301, "http://a.com/s").url.as_str(), "http://a.com/s");
     }
 
     #[test]
-    fn change_method_for_303_put() {
-        assert!(should_change_method(StatusCode::SEE_OTHER, &http::Method::PUT));
+    fn non_http_location_is_error() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert_eq!(
+            next_action(&r, StatusCode::FOUND, Some("ftp://x/"), 0).unwrap_err(),
+            RedirectError::UnsupportedScheme("ftp://x/".into())
+        );
+        assert_eq!(
+            RedirectError::UnsupportedScheme("ftp://x/".into()).to_string(),
+            "Fetch API cannot load: ftp://x/"
+        );
     }
 
     #[test]
-    fn change_method_for_303_patch() {
-        assert!(should_change_method(StatusCode::SEE_OTHER, &http::Method::PATCH));
+    fn invalid_location_is_error() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert_eq!(
+            next_action(&r, StatusCode::FOUND, Some("http://[bad/"), 0).unwrap_err(),
+            RedirectError::InvalidLocation
+        );
     }
 
     #[test]
-    fn no_change_method_for_303_get() {
-        assert!(!should_change_method(StatusCode::SEE_OTHER, &http::Method::GET));
-    }
-
-    #[test]
-    fn no_change_method_for_301() {
-        assert!(!should_change_method(
-            StatusCode::MOVED_PERMANENTLY,
-            &http::Method::POST
+    fn twenty_redirects_allowed_twenty_first_is_error() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert!(matches!(
+            next_action(&r, StatusCode::FOUND, Some("/x"), MAX_REDIRECTS - 1).unwrap(),
+            RedirectAction::Follow(_)
         ));
+        assert_eq!(
+            next_action(&r, StatusCode::FOUND, Some("/x"), MAX_REDIRECTS).unwrap_err(),
+            RedirectError::TooManyRedirects
+        );
+        assert_eq!(RedirectError::TooManyRedirects.to_string(), "Too many redirects.");
     }
 
     #[test]
-    fn no_change_method_for_307() {
-        assert!(!should_change_method(
-            StatusCode::TEMPORARY_REDIRECT,
-            &http::Method::POST
-        ));
+    fn same_url_redirect_is_not_a_loop_error_until_limit() {
+        let r = req("GET", "http://a.com/same", None, "follow");
+        assert_eq!(follow(&r, 302, "/same").url, r.url);
     }
 
     #[test]
-    fn no_change_method_for_308() {
-        assert!(!should_change_method(
-            StatusCode::PERMANENT_REDIRECT,
-            &http::Method::POST
-        ));
-    }
-
-    // -----------------------------------------------------------------------
-    // detect_loop
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn detect_loop_when_url_visited() {
-        let visited = vec![
-            "http://example.com/a".to_string(),
-            "http://example.com/b".to_string(),
-        ];
-        assert!(detect_loop(&visited, "http://example.com/a"));
+    fn post_301_302_becomes_get_without_body_and_body_headers() {
+        for code in [301, 302] {
+            let r = req("POST", "http://a.com/", Some(b"hello"), "follow");
+            let next = follow(&r, code, "/ok");
+            assert_eq!(next.method, http::Method::GET);
+            assert!(next.body.is_none());
+            assert_eq!(names(&next), ["authorization", "cookie", "x-keep"]);
+        }
     }
 
     #[test]
-    fn no_loop_when_url_new() {
-        let visited = vec![
-            "http://example.com/a".to_string(),
-            "http://example.com/b".to_string(),
-        ];
-        assert!(!detect_loop(&visited, "http://example.com/c"));
+    fn non_post_301_302_keeps_method_and_body() {
+        for method in ["PUT", "DELETE", "PATCH"] {
+            let r = req(method, "http://a.com/", Some(b"x"), "follow");
+            let next = follow(&r, 301, "/ok");
+            assert_eq!(next.method.as_str(), method);
+            assert_eq!(next.body.as_deref(), Some(&b"x"[..]));
+            assert!(next.header("content-type").is_some());
+        }
     }
 
     #[test]
-    fn no_loop_when_empty_history() {
-        let visited = vec![];
-        assert!(!detect_loop(&visited, "http://example.com/"));
+    fn see_other_becomes_get_except_for_get_and_head() {
+        let next = follow(&req("PUT", "http://a.com/", Some(b"x"), "follow"), 303, "/ok");
+        assert_eq!(next.method, http::Method::GET);
+        assert!(next.body.is_none());
+        assert!(next.header("content-type").is_none());
+
+        let next = follow(&req("HEAD", "http://a.com/", None, "follow"), 303, "/ok");
+        assert_eq!(next.method, http::Method::HEAD);
+        let next = follow(&req("GET", "http://a.com/", None, "follow"), 303, "/ok");
+        assert_eq!(next.method, http::Method::GET);
+        assert!(next.header("content-type").is_some());
+    }
+
+    #[test]
+    fn temporary_and_permanent_redirect_preserve_method_and_body() {
+        for code in [307, 308] {
+            let r = req("POST", "http://a.com/", Some(b"hello"), "follow");
+            let next = follow(&r, code, "/ok");
+            assert_eq!(next.method, http::Method::POST);
+            assert_eq!(next.body.as_deref(), Some(&b"hello"[..]));
+            assert_eq!(next.headers, r.headers);
+        }
+    }
+
+    #[test]
+    fn cross_origin_strips_authorization_only() {
+        let r = req("POST", "http://localhost:1/", Some(b"x"), "follow");
+        let next = follow(&r, 307, "http://127.0.0.1:1/ok");
+        assert_eq!(names(&next), ["cookie", "content-type", "content-language", "x-keep"]);
+        // scheme change is cross-origin too
+        let next = follow(&r, 307, "https://localhost:1/ok");
+        assert!(next.header("authorization").is_none());
+    }
+
+    #[test]
+    fn same_origin_keeps_authorization() {
+        let r = req("GET", "http://a.com/", None, "follow");
+        assert!(follow(&r, 302, "http://a.com:80/x").header("authorization").is_some());
     }
 }
