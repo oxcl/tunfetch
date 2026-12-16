@@ -241,3 +241,56 @@ async fn into_inner_returns_stream() {
     // We can get the stream back without consuming it
     let _stream = tunnel.into_inner();
 }
+
+// -----------------------------------------------------------------------
+// IP literal targets use the IPv4 / IPv6 address types
+// -----------------------------------------------------------------------
+
+async fn socks5_connect_request_for(host: &str, port: u16) -> Vec<u8> {
+    let proxy = Proxy::from_url("socks5://proxy.example.com:1080").unwrap();
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut mock = MockServer::new(vec![
+        vec![0x05, 0x00],
+        vec![0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ]);
+    let server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        mock
+    });
+    let mut tunnel = Socks5Tunnel::new(client, &proxy, host.to_string(), port);
+    tunnel.connect().await.unwrap();
+    let mock = server_task.await.unwrap();
+    // Skip the 3-byte greeting
+    mock.client_data()[3..].to_vec()
+}
+
+#[tokio::test]
+async fn socks5_ipv4_target_uses_atyp_1() {
+    let req = socks5_connect_request_for("127.0.0.1", 443).await;
+    assert_eq!(req, vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xBB]);
+}
+
+#[tokio::test]
+async fn socks5_ipv6_target_uses_atyp_4() {
+    for host in ["::1", "[::1]"] {
+        let req = socks5_connect_request_for(host, 80).await;
+        let mut expected = vec![0x05, 0x01, 0x00, 0x04];
+        expected.extend_from_slice(&[0u8; 15]);
+        expected.push(1);
+        expected.extend_from_slice(&[0x00, 0x50]);
+        assert_eq!(req, expected, "host {host}");
+    }
+}
+
+#[tokio::test]
+async fn socks5_domain_too_long_is_rejected() {
+    let proxy = Proxy::from_url("socks5://proxy.example.com:1080").unwrap();
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut mock = MockServer::new(vec![vec![0x05, 0x00]]);
+    let _server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+    });
+    let mut tunnel = Socks5Tunnel::new(client, &proxy, "a".repeat(256), 80);
+    let err = tunnel.connect().await.unwrap_err();
+    assert!(matches!(err, ConnectError::Socks5(Socks5Error::HostTooLong(_))));
+}

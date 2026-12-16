@@ -10,21 +10,24 @@
 //!     body: ReadableStream | null, url, redirected }
 //! Failures reject with a `TypeError`, aborts with `signal.reason`.
 
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use futures_util::StreamExt;
 use js_sys::{Array, Object, Reflect, Uint8Array};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use worker::Socket;
 
 use crate::net::body::{Abort, BodyError};
-use crate::net::connection::{Connection, Connector, Scheme, Target};
+use crate::net::connection::{Connection, Connector, Target};
 use crate::net::fetch::{fetch, FetchError, FetchResponse};
 use crate::net::proxy::Proxy;
 use crate::net::request::FetchRequest;
+use crate::net::transport::{open_connection, TransportOptions};
+use crate::tls_opts::parse_tls_settings;
+
+/// Message of a JS error value (TypeError from option parsing) as a string.
+fn js_error_message(e: JsValue) -> String {
+    js_sys::Error::from(e).message().into()
+}
 
 #[wasm_bindgen]
 pub async fn tunfetch_core(opts: JsValue) -> Result<JsValue, JsValue> {
@@ -32,7 +35,7 @@ pub async fn tunfetch_core(opts: JsValue) -> Result<JsValue, JsValue> {
 
     let options = CoreOptions::from_js(&opts).map_err(type_error)?;
     let abort = options.signal.as_ref().map(abort_from_signal);
-    let connector = SocketConnector { proxy: options.proxy };
+    let connector = SocketConnector { transport: options.transport };
 
     match fetch(&connector, options.request, abort).await {
         Ok(response) => Ok(response_to_js(response, options.signal)),
@@ -47,7 +50,7 @@ pub async fn tunfetch_core(opts: JsValue) -> Result<JsValue, JsValue> {
 
 struct CoreOptions {
     request: FetchRequest,
-    proxy: Option<Proxy>,
+    transport: TransportOptions,
     signal: Option<web_sys::AbortSignal>,
 }
 
@@ -73,7 +76,11 @@ impl CoreOptions {
             v => Some(v.dyn_into::<web_sys::AbortSignal>().map_err(|_| "signal must be an AbortSignal")?),
         };
 
-        Ok(CoreOptions { request, proxy, signal })
+        let tls = parse_tls_settings(&get(opts, "tls")?, "tls").map_err(js_error_message)?;
+        let proxy_tls = parse_tls_settings(&get(opts, "proxyTls")?, "proxyTls").map_err(js_error_message)?;
+        let transport = TransportOptions { proxy, tls, proxy_tls };
+
+        Ok(CoreOptions { request, transport, signal })
     }
 }
 
@@ -192,78 +199,17 @@ fn response_to_js(response: FetchResponse, signal: Option<web_sys::AbortSignal>)
 // ---------------------------------------------------------------------------
 
 struct SocketConnector {
-    proxy: Option<Proxy>,
+    transport: TransportOptions,
 }
 
 impl Connector for SocketConnector {
     async fn connect(&self, target: &Target) -> Result<Connection, String> {
-        establish_connection(target, self.proxy.as_ref()).await
+        establish_connection(target, &self.transport).await
     }
 }
 
-/// Open a connection to `target`, directly or through `proxy`.
-///
-/// NOTE(merge): this is the only place that knows how connections are made;
-/// it is meant to be replaced by `net::transport::open_connection(...)`
-/// (which adds TLS and absolute-form requests via HTTP proxies). Keep the
-/// `CloseOnDrop` wrapping of the socket: hyper drops the io when a response
-/// is done/cancelled, and worker sockets are not closed on drop otherwise.
-async fn establish_connection(target: &Target, proxy: Option<&Proxy>) -> Result<Connection, String> {
-    if target.scheme == Scheme::Https {
-        return Err(format!("https targets are not supported yet ({}:{})", target.host, target.port));
-    }
-    let (host, port) = match proxy {
-        Some(p) => (p.host.clone(), p.port),
-        None => (target.host.clone(), target.port),
-    };
-    let socket = Socket::builder().connect(host, port).map_err(|e| e.to_string())?;
-    let socket = CloseOnDrop(Some(socket));
-    socket.0.as_ref().unwrap().opened().await.map_err(|e| e.to_string())?;
-
-    let socket = match proxy {
-        Some(p) => crate::net::connect::connect_through_proxy(socket, p, target.host.clone(), target.port)
-            .await
-            .map_err(|e| e.to_string())?,
-        None => socket,
-    };
-    Ok(Connection::origin(socket))
-}
-
-/// Closes the worker socket when dropped.
-struct CloseOnDrop(Option<Socket>);
-
-impl CloseOnDrop {
-    fn socket(&mut self) -> Pin<&mut Socket> {
-        Pin::new(self.0.as_mut().expect("socket present until drop"))
-    }
-}
-
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut socket) = self.0.take() {
-            crate::net::rt::spawn_local(async move {
-                let _ = socket.close().await;
-            });
-        }
-    }
-}
-
-impl AsyncRead for CloseOnDrop {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        self.socket().poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for CloseOnDrop {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        self.socket().poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.socket().poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.socket().poll_shutdown(cx)
-    }
+/// Open a connection to `target` (direct or via the configured proxy, with
+/// userland TLS where needed). See `net::transport::open_connection`.
+async fn establish_connection(target: &Target, transport: &TransportOptions) -> Result<Connection, String> {
+    open_connection(target, transport).await.map_err(|e| e.to_string())
 }

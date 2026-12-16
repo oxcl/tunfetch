@@ -13,6 +13,22 @@ pub enum ConnectError {
 
     #[error("{0}")]
     Http(#[from] super::proxy_http::HttpTunnelError),
+
+    #[error("{0}")]
+    Tls(#[from] super::tls::TlsError),
+
+    #[error("failed to connect to {address}: {source}")]
+    Dial {
+        address: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("unsupported URL scheme: {0}")]
+    UnsupportedScheme(String),
+
+    #[error("URL has no host")]
+    MissingHost,
 }
 
 /// Establish a tunnel through the given proxy to the target host and port.

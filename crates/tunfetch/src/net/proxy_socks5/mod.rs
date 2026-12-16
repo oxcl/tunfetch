@@ -4,7 +4,10 @@ pub use error::Socks5Error;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use std::net::IpAddr;
+
 use super::connect::ConnectError;
+use super::host::parse_ip;
 use super::proxy::Proxy;
 use super::tunnel::Tunnel;
 
@@ -103,10 +106,25 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
     async fn connect_request(&mut self) -> Result<(), Socks5Error> {
         let mut req = vec![0x05, 0x01, 0x00]; // version, cmd=connect, reserved
 
-        // Encode target as domain name (atyp=0x03)
-        req.push(0x03);
-        req.push(self.target_host.len() as u8);
-        req.extend_from_slice(self.target_host.as_bytes());
+        // Encode the target address: IPv4 (0x01), IPv6 (0x04) or domain name (0x03)
+        match parse_ip(&self.target_host) {
+            Some(IpAddr::V4(ip)) => {
+                req.push(0x01);
+                req.extend_from_slice(&ip.octets());
+            }
+            Some(IpAddr::V6(ip)) => {
+                req.push(0x04);
+                req.extend_from_slice(&ip.octets());
+            }
+            None => {
+                let host = self.target_host.as_bytes();
+                let len = u8::try_from(host.len())
+                    .map_err(|_| Socks5Error::HostTooLong(host.len()))?;
+                req.push(0x03);
+                req.push(len);
+                req.extend_from_slice(host);
+            }
+        }
         req.extend_from_slice(&self.target_port.to_be_bytes());
 
         self.stream.write_all(&req).await?;

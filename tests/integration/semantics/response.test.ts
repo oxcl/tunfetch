@@ -1,15 +1,20 @@
 // Response semantics, each expectation checked against native fetch().
 import { describe, it, expect } from "vitest";
 import { HTTPBIN, both, core } from "./helpers";
+import { tunfetch } from "../../../crates/tunfetch/pkg/tunfetch";
 
 describe("response head", () => {
   it("status and statusText from the reason phrase", async () => {
+    // Direct through the Rust core (`tls: {}` forces the core path without a
+    // proxy): a forwarding HTTP proxy such as squid rewrites the reason phrase
+    // (e.g. "CREATED" -> "Created"), so it can't be compared to native here.
     for (const code of [200, 201, 404, 418, 500, 503]) {
-      const r = await both(() => `${HTTPBIN}/status/${code}`);
-      expect(r.core.status).toBe(code);
-      expect(r.core.statusText).toBe(r.native.statusText);
-      expect(r.core.ok).toBe(r.native.ok);
-      await Promise.all([r.core.arrayBuffer(), r.native.arrayBuffer()]);
+      const url = `${HTTPBIN}/status/${code}`;
+      const [c, n] = await Promise.all([tunfetch(url, { tls: {} } as any), fetch(url)]);
+      expect(c.status).toBe(code);
+      expect(c.statusText).toBe(n.statusText);
+      expect(c.ok).toBe(n.ok);
+      await Promise.all([c.arrayBuffer(), n.arrayBuffer()]);
     }
   });
 

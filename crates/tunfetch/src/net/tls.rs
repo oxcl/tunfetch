@@ -1,0 +1,542 @@
+//! Userland TLS (rustls + ring) over any `AsyncRead + AsyncWrite` stream.
+//!
+//! Cloudflare's runtime TLS cannot be layered inside a proxy tunnel, so every TLS
+//! session (to an `https://` proxy, to an `https://` target, or both nested) is
+//! performed here, inside the wasm module.
+
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+use super::host::strip_brackets;
+
+/// TLS settings for one TLS hop (the `tls` or `proxyTls` option).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsSettings {
+    /// Extra trusted CA certificates (PEM), added to the webpki root store.
+    pub ca_pems: Vec<String>,
+    /// When false, any server certificate is accepted (like Node's `rejectUnauthorized: false`).
+    pub reject_unauthorized: bool,
+}
+
+impl Default for TlsSettings {
+    fn default() -> Self {
+        Self {
+            ca_pems: Vec::new(),
+            reject_unauthorized: true,
+        }
+    }
+}
+
+/// Errors from TLS configuration or handshakes.
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    #[error("invalid CA certificate: {0}")]
+    InvalidCa(String),
+
+    #[error("invalid TLS server name: {0}")]
+    InvalidServerName(String),
+
+    #[error("TLS configuration error: {0}")]
+    Config(#[from] rustls::Error),
+
+    #[error("TLS handshake with {host} failed: {source}")]
+    Handshake {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// The ALPN protocol we speak over TLS.
+pub const ALPN_HTTP11: &[u8] = b"http/1.1";
+
+// ring is the provider that builds for wasm32-unknown-unknown; its deprecation
+// note is about missing post-quantum key exchange, which we accept.
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// rustls' default time provider uses `std::time::SystemTime`, which panics on
+/// wasm32-unknown-unknown; use the JS clock there instead.
+#[cfg(target_arch = "wasm32")]
+fn time_provider() -> Arc<dyn rustls::time_provider::TimeProvider> {
+    #[derive(Debug)]
+    struct JsDateTimeProvider;
+
+    impl rustls::time_provider::TimeProvider for JsDateTimeProvider {
+        fn current_time(&self) -> Option<UnixTime> {
+            let millis = js_sys::Date::now();
+            Some(UnixTime::since_unix_epoch(std::time::Duration::from_millis(
+                millis as u64,
+            )))
+        }
+    }
+
+    Arc::new(JsDateTimeProvider)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn time_provider() -> Arc<dyn rustls::time_provider::TimeProvider> {
+    Arc::new(rustls::time_provider::DefaultTimeProvider)
+}
+
+/// Parse every certificate in a PEM string.
+fn parse_pem_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsError::InvalidCa(e.to_string()))?;
+    if certs.is_empty() {
+        return Err(TlsError::InvalidCa("no PEM certificate found".into()));
+    }
+    Ok(certs)
+}
+
+/// Build a rustls client config for the given settings.
+pub fn client_config(settings: &TlsSettings) -> Result<Arc<ClientConfig>, TlsError> {
+    let provider = crypto_provider();
+    let builder = ClientConfig::builder_with_details(provider.clone(), time_provider())
+        .with_safe_default_protocol_versions()?;
+
+    let mut config = if settings.reject_unauthorized {
+        let mut roots = RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        for pem in &settings.ca_pems {
+            for cert in parse_pem_certs(pem)? {
+                roots
+                    .add(cert)
+                    .map_err(|e| TlsError::InvalidCa(e.to_string()))?;
+            }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
+            .with_no_client_auth()
+    };
+
+    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Convert a URL host into a TLS server name. IP literals (including bracketed
+/// IPv6) become IP server names, for which rustls sends no SNI.
+pub fn server_name(host: &str) -> Result<ServerName<'static>, TlsError> {
+    let bare = strip_brackets(host);
+    ServerName::try_from(bare.to_string()).map_err(|_| TlsError::InvalidServerName(host.into()))
+}
+
+/// Perform a TLS client handshake with `host` over `stream`.
+pub async fn connect_tls<S>(
+    stream: S,
+    host: &str,
+    settings: &TlsSettings,
+) -> Result<ClientTlsStream<S>, TlsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let config = client_config(settings)?;
+    let name = server_name(host)?;
+    TlsConnector::from(config)
+        .connect(name, stream)
+        .await
+        .map(|inner| ClientTlsStream { inner })
+        .map_err(|source| TlsError::Handshake {
+            host: host.to_string(),
+            source,
+        })
+}
+
+/// Client TLS stream that treats a peer closing the transport without a TLS
+/// `close_notify` as a clean EOF, like browsers and curl do for HTTP/1.1.
+/// HTTP framing (Content-Length / chunked) still detects truncated bodies.
+pub struct ClientTlsStream<S> {
+    inner: TlsStream<S>,
+}
+
+impl<S> ClientTlsStream<S> {
+    pub fn get_ref(&self) -> (&S, &rustls::ClientConnection) {
+        self.inner.get_ref()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ClientTlsStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::new(&mut self.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClientTlsStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Certificate verifier used for `rejectUnauthorized: false`: accepts any
+/// certificate chain and name, but still checks handshake signatures so the
+/// session is bound to the presented key.
+#[derive(Debug)]
+struct AcceptAnyServerCert {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::test_utils::{tls_accept, TestCa};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What the server observed about the handshake.
+    #[derive(Debug)]
+    struct ServerView {
+        sni: Option<String>,
+        alpn: Option<Vec<u8>>,
+    }
+
+    /// Run a TLS echo-ish server on one end of a duplex and a client on the
+    /// other. On success the client sends "ping" and expects "pong".
+    async fn handshake(
+        server_config: Arc<rustls::ServerConfig>,
+        host: &str,
+        settings: &TlsSettings,
+    ) -> (Result<Option<Vec<u8>>, TlsError>, Option<ServerView>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            let mut tls = match acceptor.accept(server).await {
+                Ok(tls) => tls,
+                Err(_) => return None,
+            };
+            let view = ServerView {
+                sni: tls.get_ref().1.server_name().map(str::to_string),
+                alpn: tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec),
+            };
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            tls.write_all(b"pong").await.unwrap();
+            tls.flush().await.unwrap();
+            Some(view)
+        });
+
+        let result = match connect_tls(client, host, settings).await {
+            Ok(mut tls) => {
+                let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+                tls.write_all(b"ping").await.unwrap();
+                tls.flush().await.unwrap();
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"pong");
+                Ok(alpn)
+            }
+            Err(e) => Err(e),
+        };
+
+        (result, server_task.await.unwrap())
+    }
+
+    fn trusting(ca: &TestCa) -> TlsSettings {
+        TlsSettings {
+            ca_pems: vec![ca.pem()],
+            reject_unauthorized: true,
+        }
+    }
+
+    fn insecure() -> TlsSettings {
+        TlsSettings {
+            ca_pems: vec![],
+            reject_unauthorized: false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn default_settings_verify_with_no_extra_cas() {
+        let s = TlsSettings::default();
+        assert!(s.reject_unauthorized);
+        assert!(s.ca_pems.is_empty());
+    }
+
+    #[test]
+    fn default_config_builds_and_offers_http11() {
+        let config = client_config(&TlsSettings::default()).unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn invalid_ca_pem_is_rejected() {
+        let settings = TlsSettings {
+            ca_pems: vec!["not a certificate".into()],
+            reject_unauthorized: true,
+        };
+        assert!(matches!(
+            client_config(&settings).unwrap_err(),
+            TlsError::InvalidCa(_)
+        ));
+    }
+
+    #[test]
+    fn invalid_ca_pem_is_ignored_when_not_verifying() {
+        let settings = TlsSettings {
+            ca_pems: vec!["not a certificate".into()],
+            reject_unauthorized: false,
+        };
+        assert!(client_config(&settings).is_ok());
+    }
+
+    #[test]
+    fn pem_bundle_with_multiple_certs_is_accepted() {
+        let bundle = format!("{}\n{}", TestCa::new("a").pem(), TestCa::new("b").pem());
+        assert_eq!(parse_pem_certs(&bundle).unwrap().len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Server names
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn server_name_for_dns_host() {
+        assert!(matches!(
+            server_name("example.com").unwrap(),
+            ServerName::DnsName(_)
+        ));
+    }
+
+    #[test]
+    fn server_name_for_ip_literals() {
+        assert!(matches!(
+            server_name("127.0.0.1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name("[::1]").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            server_name("::1").unwrap(),
+            ServerName::IpAddress(_)
+        ));
+    }
+
+    #[test]
+    fn server_name_rejects_garbage() {
+        assert!(matches!(
+            server_name("bad host!").unwrap_err(),
+            TlsError::InvalidServerName(_)
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Handshakes
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn handshake_succeeds_with_custom_ca() {
+        let ca = TestCa::new("test ca");
+        let (res, view) = handshake(ca.server_config(&["localhost"]), "localhost", &trusting(&ca)).await;
+        assert_eq!(res.unwrap(), Some(b"http/1.1".to_vec()));
+        let view = view.unwrap();
+        assert_eq!(view.sni.as_deref(), Some("localhost"));
+        assert_eq!(view.alpn.as_deref(), Some(&b"http/1.1"[..]));
+    }
+
+    #[tokio::test]
+    async fn handshake_succeeds_when_ca_is_one_of_several() {
+        let ca = TestCa::new("test ca");
+        let settings = TlsSettings {
+            ca_pems: vec![TestCa::new("other").pem(), ca.pem()],
+            reject_unauthorized: true,
+        };
+        let (res, _) = handshake(ca.server_config(&["localhost"]), "localhost", &settings).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn unknown_ca_is_rejected_by_default() {
+        let ca = TestCa::new("test ca");
+        let (res, view) = handshake(
+            ca.server_config(&["localhost"]),
+            "localhost",
+            &TlsSettings::default(),
+        )
+        .await;
+        let err = res.unwrap_err();
+        assert!(matches!(err, TlsError::Handshake { .. }));
+        assert!(err.to_string().contains("UnknownIssuer"), "{err}");
+        assert!(view.is_none());
+    }
+
+    #[tokio::test]
+    async fn hostname_mismatch_is_rejected() {
+        let ca = TestCa::new("test ca");
+        let (res, _) = handshake(ca.server_config(&["other.test"]), "localhost", &trusting(&ca)).await;
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("not valid for name"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn reject_unauthorized_false_accepts_unknown_ca() {
+        let ca = TestCa::new("test ca");
+        let (res, _) = handshake(ca.server_config(&["localhost"]), "localhost", &insecure()).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn reject_unauthorized_false_accepts_hostname_mismatch() {
+        let ca = TestCa::new("test ca");
+        let (res, _) = handshake(ca.server_config(&["other.test"]), "localhost", &insecure()).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn no_sni_for_ipv4_literal() {
+        let ca = TestCa::new("test ca");
+        let (res, view) = handshake(ca.server_config(&["127.0.0.1"]), "127.0.0.1", &trusting(&ca)).await;
+        assert!(res.is_ok());
+        assert_eq!(view.unwrap().sni, None);
+    }
+
+    #[tokio::test]
+    async fn ipv6_literal_is_verified_against_ip_san_without_sni() {
+        let ca = TestCa::new("test ca");
+        let (res, view) = handshake(ca.server_config(&["::1"]), "[::1]", &trusting(&ca)).await;
+        assert!(res.is_ok());
+        assert_eq!(view.unwrap().sni, None);
+    }
+
+    #[tokio::test]
+    async fn missing_close_notify_reads_as_clean_eof() {
+        // Many HTTP/1.1 servers close the TCP connection without sending a TLS
+        // close_notify. Browsers/curl treat that as EOF; so must we (bodies
+        // delimited by connection close would otherwise fail).
+        let ca = TestCa::new("eof ca");
+        let config = ca.server_config(&["eof.test"]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut tls = tokio_rustls::TlsAcceptor::from(config).accept(server).await.unwrap();
+            tls.write_all(b"body until close").await.unwrap();
+            tls.flush().await.unwrap();
+            // Drop the transport without close_notify.
+            let (inner, _session) = tls.into_inner();
+            drop(inner);
+        });
+        let mut tls = connect_tls(client, "eof.test", &trusting(&ca)).await.unwrap();
+        let mut out = Vec::new();
+        tls.read_to_end(&mut out).await.expect("EOF without close_notify must not be an error");
+        assert_eq!(out, b"body until close");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_in_tls() {
+        // Outer session (e.g. to an https proxy) carrying an inner session (to the target).
+        let outer_ca = TestCa::new("proxy ca");
+        let inner_ca = TestCa::new("target ca");
+        let outer_cfg = outer_ca.server_config(&["proxy.test"]);
+        let inner_cfg = inner_ca.server_config(&["target.test"]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let outer = tls_accept(server, outer_cfg).await;
+            let mut inner = tls_accept(outer, inner_cfg).await;
+            assert_eq!(inner.get_ref().1.server_name(), Some("target.test"));
+            inner.write_all(b"hello from inside").await.unwrap();
+            inner.shutdown().await.unwrap();
+        });
+
+        let outer = connect_tls(client, "proxy.test", &trusting(&outer_ca)).await.unwrap();
+        let mut inner = connect_tls(outer, "target.test", &trusting(&inner_ca)).await.unwrap();
+        let mut got = Vec::new();
+        inner.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello from inside");
+        server_task.await.unwrap();
+    }
+}

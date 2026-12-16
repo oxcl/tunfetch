@@ -150,3 +150,57 @@ async fn into_inner_returns_stream() {
 
     let _stream = tunnel.into_inner();
 }
+
+// -----------------------------------------------------------------------
+// IPv6 literal targets are bracketed in the CONNECT authority
+// -----------------------------------------------------------------------
+
+async fn connect_request_for(proxy: &str, host: &str, port: u16) -> String {
+    let proxy = Proxy::from_url(proxy).unwrap();
+    let (client, mut server) = tokio::io::duplex(2048);
+    let mut mock = MockServer::new(vec![http_response(200)]);
+    let server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        mock
+    });
+    let mut tunnel = HttpTunnel::new(client, &proxy, host.to_string(), port);
+    tunnel.connect().await.unwrap();
+    let mock = server_task.await.unwrap();
+    String::from_utf8(mock.client_data().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn http_connect_ipv6_target_bare() {
+    let request = connect_request_for("http://proxy.example.com:8080", "::1", 443).await;
+    assert!(request.starts_with("CONNECT [::1]:443 HTTP/1.1\r\n"), "{request}");
+    assert!(request.contains("Host: [::1]:443\r\n"));
+}
+
+#[tokio::test]
+async fn http_connect_ipv6_target_bracketed() {
+    let request = connect_request_for("http://proxy.example.com:8080", "[2001:db8::1]", 8443).await;
+    assert!(request.starts_with("CONNECT [2001:db8::1]:8443 HTTP/1.1\r\n"), "{request}");
+}
+
+// -----------------------------------------------------------------------
+// Username without password still authenticates (empty password)
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_connect_username_only_auth() {
+    let request = connect_request_for("http://user@proxy.example.com:8080", "target.example.com", 443).await;
+    // base64("user:") = "dXNlcjo="
+    assert!(request.contains("Proxy-Authorization: Basic dXNlcjo=\r\n"), "{request}");
+}
+
+#[tokio::test]
+async fn http_connect_percent_encoded_credentials_are_decoded() {
+    let request = connect_request_for(
+        "http://us%40er:p%3Ass@proxy.example.com:8080",
+        "target.example.com",
+        443,
+    )
+    .await;
+    // base64("us@er:p:ss") = "dXNAZXI6cDpzcw=="
+    assert!(request.contains("Proxy-Authorization: Basic dXNAZXI6cDpzcw==\r\n"), "{request}");
+}

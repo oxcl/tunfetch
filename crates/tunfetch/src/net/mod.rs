@@ -14,6 +14,9 @@ pub mod http_url;
 pub mod redirect;
 pub mod request;
 pub mod rt;
+pub mod host;
+pub mod tls;
+pub mod transport;
 
 #[cfg(test)]
 pub mod test_utils;

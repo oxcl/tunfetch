@@ -43,11 +43,27 @@ idna_adapter = "=1.0.0"
 # Automatic response decompression (gzip, br), mirroring Workers fetch().
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli-decompressor = "5"
+# Userland TLS (runtime TLS cannot be layered inside a proxy tunnel on Workers).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Native builds (unit tests) drive hyper connections with tokio's LocalSet.
 tokio = { version = "1", features = ["io-util", "rt"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# ring needs the JS-backed getrandom on wasm32-unknown-unknown
+ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
+# rustls references UnixTime::now(), which pki-types only provides on
+# wasm32-unknown-unknown with the `web` feature
+rustls-pki-types = { version = "1", features = ["web"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 futures = "0.3"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -5,34 +5,14 @@
 //! backed by `cloudflare:sockets` (+ proxy tunnel / TLS), in unit tests by
 //! in-memory duplex streams.
 //!
-//! NOTE(merge): `Target`, `Scheme`, `RequestForm` and `Connection` mirror the
-//! shapes of `net::transport` from the design brief. When the transport module
-//! lands, replace the definitions here with re-exports from it.
+//! `Target`, `Scheme`, `RequestForm` and `Connection` are defined by
+//! `net::transport` (which also implements the real connector logic).
 
 use std::future::Future;
 
-use tokio::io::{AsyncRead, AsyncWrite};
-
 use super::http_url::HttpUrl;
 
-/// Byte stream a request is written to (TCP socket, tunnel, TLS session, ...).
-pub trait Io: AsyncRead + AsyncWrite + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Unpin> Io for T {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scheme {
-    Http,
-    Https,
-}
-
-/// Origin server a request is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Target {
-    pub scheme: Scheme,
-    /// Hostname or IP literal (IPv6 without brackets).
-    pub host: String,
-    pub port: u16,
-}
+pub use super::transport::{Connection, Io, RequestForm, Scheme, Target};
 
 impl Target {
     pub fn from_url(url: &HttpUrl) -> Self {
@@ -42,25 +22,6 @@ impl Target {
             port: url.port(),
         }
     }
-}
-
-/// How the request line must address the resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestForm {
-    /// `GET /path?query HTTP/1.1` (direct connection or tunnel).
-    Origin,
-    /// `GET http://host/path?query HTTP/1.1` (plain-HTTP target via an HTTP
-    /// proxy, no CONNECT).
-    Absolute,
-}
-
-/// An established connection, ready for an HTTP/1.1 exchange.
-pub struct Connection {
-    pub io: Box<dyn Io>,
-    pub request_form: RequestForm,
-    /// Value for a `Proxy-Authorization` header the request must carry
-    /// (absolute-form requests to an authenticating HTTP proxy).
-    pub proxy_authorization: Option<String>,
 }
 
 impl Connection {

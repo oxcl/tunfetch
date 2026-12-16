@@ -9,5 +9,6 @@
 pub mod net;
 
 mod bindings;
+mod tls_opts;
 
 pub use bindings::tunfetch_core;
