@@ -36,6 +36,8 @@ declare module "vitest" {
     modeFilter: string;
     /** TUNFETCH_PARITY_DUMP=1: parity suites log the native observations */
     parityDump: boolean;
+    /** TUNFETCH_BENCH_N: iterations per benchmark case ("" = default) */
+    benchIterations: string;
   }
 }
 
@@ -172,6 +174,7 @@ export default async function setup({ provide }: TestProject) {
   provide("httpsProxyAuth", `https://localhost:${PORTS.httpsProxyAuth}`);
   provide("modeFilter", process.env.TUNFETCH_MODES ?? "");
   provide("parityDump", process.env.TUNFETCH_PARITY_DUMP === "1");
+  provide("benchIterations", process.env.TUNFETCH_BENCH_N ?? "");
 
   return async () => {
     console.log("Stopping containers...");
