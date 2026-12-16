@@ -12,6 +12,9 @@ wasm-pack build --target bundler "$SCRIPT_DIR"
 # https://developers.cloudflare.com/workers/languages/rust/#:~:text=If%20you%20are%20using,to/mylib.js%22%3B
 # The patched instantiation lives in tunfetch_wasm_cf.js; the public entry
 # point tunfetch.js is the JS wrapper from js/ which imports it.
+# tunfetch_wasm_cf.js MUST be listed in package.json "sideEffects" below:
+# otherwise bundlers (wrangler/esbuild) resolve tunfetch_core straight from
+# tunfetch_wasm_bg.js and drop the instantiation.
 echo "Patching wasm instantiation for Cloudflare Workers..."
 cat > "$PKG_DIR/tunfetch_wasm_cf.js" << 'PATCH'
 import * as imports from "./tunfetch_wasm_bg.js";
@@ -61,6 +64,8 @@ cat > "$PKG_DIR/package.json" << 'PKGJSON'
   "types": "tunfetch.d.ts",
   "sideEffects": [
     "./tunfetch.js",
+    "./tunfetch_wasm_cf.js",
+    "./tunfetch_wasm_bg.js",
     "./snippets/*"
   ]
 }
