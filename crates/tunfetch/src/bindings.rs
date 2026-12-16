@@ -34,11 +34,17 @@ pub async fn tunfetch_core(opts: JsValue) -> Result<JsValue, JsValue> {
     console_error_panic_hook::set_once();
 
     let options = CoreOptions::from_js(&opts).map_err(type_error)?;
-    let abort = options.signal.as_ref().map(abort_from_signal);
+    // `listener` (if any) is dropped, removing the JS abort listener, once the
+    // request settles: here on error / body-less responses, or together with
+    // the response body stream.
+    let (abort, listener) = match options.signal.as_ref().map(abort_from_signal) {
+        Some((abort, listener)) => (Some(abort), listener),
+        None => (None, None),
+    };
     let connector = SocketConnector { transport: options.transport };
 
     match fetch(&connector, options.request, abort).await {
-        Ok(response) => Ok(response_to_js(response, options.signal)),
+        Ok(response) => Ok(response_to_js(response, options.signal, listener)),
         Err(FetchError::Aborted) => Err(abort_reason(options.signal.as_ref())),
         Err(e) => Err(type_error(e.to_string())),
     }
@@ -128,21 +134,41 @@ fn get_body(obj: &JsValue) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes.to_vec()))
 }
 
-fn abort_from_signal(signal: &web_sys::AbortSignal) -> Abort {
+/// An `abort` listener registered on a JS `AbortSignal`; removed on drop so a
+/// long-lived signal shared by many requests does not accumulate listeners.
+struct AbortListener {
+    signal: web_sys::AbortSignal,
+    callback: Closure<dyn FnMut()>,
+}
+
+impl Drop for AbortListener {
+    fn drop(&mut self) {
+        let _ = self
+            .signal
+            .remove_event_listener_with_callback("abort", self.callback.as_ref().unchecked_ref());
+    }
+}
+
+fn abort_from_signal(signal: &web_sys::AbortSignal) -> (Abort, Option<AbortListener>) {
     let (trigger, abort) = Abort::new();
     if signal.aborted() {
         trigger.fire();
-        return abort;
+        return (abort, None);
     }
-    let callback = Closure::once_into_js(move || trigger.fire());
+    let mut trigger = Some(trigger);
+    let callback = Closure::<dyn FnMut()>::new(move || {
+        if let Some(trigger) = trigger.take() {
+            trigger.fire();
+        }
+    });
     let options = web_sys::AddEventListenerOptions::new();
     options.set_once(true);
     let _ = signal.add_event_listener_with_callback_and_add_event_listener_options(
         "abort",
-        callback.unchecked_ref(),
+        callback.as_ref().unchecked_ref(),
         &options,
     );
-    abort
+    (abort, Some(AbortListener { signal: signal.clone(), callback }))
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +190,11 @@ fn set(obj: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(obj, &JsValue::from_str(key), value);
 }
 
-fn response_to_js(response: FetchResponse, signal: Option<web_sys::AbortSignal>) -> JsValue {
+fn response_to_js(
+    response: FetchResponse,
+    signal: Option<web_sys::AbortSignal>,
+    listener: Option<AbortListener>,
+) -> JsValue {
     let obj = Object::new();
     set(&obj, "status", &JsValue::from(response.status));
     set(&obj, "statusText", &JsValue::from_str(&response.status_text));
@@ -177,10 +207,14 @@ fn response_to_js(response: FetchResponse, signal: Option<web_sys::AbortSignal>)
 
     let body = match response.body {
         Some(body) => {
-            let stream = body.map(move |chunk| match chunk {
-                Ok(bytes) => Ok(Uint8Array::from(&bytes[..]).into()),
-                Err(BodyError::Aborted) => Err(abort_reason(signal.as_ref())),
-                Err(e) => Err(type_error(e.to_string())),
+            let stream = body.map(move |chunk| {
+                // The abort listener lives as long as the body stream.
+                let _listener = &listener;
+                match chunk {
+                    Ok(bytes) => Ok(Uint8Array::from(&bytes[..]).into()),
+                    Err(BodyError::Aborted) => Err(abort_reason(signal.as_ref())),
+                    Err(e) => Err(type_error(e.to_string())),
+                }
             });
             // Pull-based: backpressure is respected, and cancelling the JS
             // stream drops the Rust body, which closes the connection.

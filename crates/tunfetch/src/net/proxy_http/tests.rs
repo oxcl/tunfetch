@@ -204,3 +204,111 @@ async fn http_connect_percent_encoded_credentials_are_decoded() {
     // base64("us@er:p:ss") = "dXNAZXI6cDpzcw=="
     assert!(request.contains("Proxy-Authorization: Basic dXNAZXI6cDpzcw==\r\n"), "{request}");
 }
+
+// -----------------------------------------------------------------------
+// CONNECT response parsing limits
+// -----------------------------------------------------------------------
+
+/// Run a CONNECT handshake against a canned proxy response (the proxy closes
+/// the connection after sending it).
+async fn connect_with_response(response: Vec<u8>) -> Result<(), ConnectError> {
+    let proxy = Proxy::from_url("http://proxy.example.com:8080").unwrap();
+    let (client, mut server) = tokio::io::duplex(1 << 20);
+    let mut mock = MockServer::new(vec![response]);
+    let _server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut server).await;
+        let mut rest = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest).await;
+    });
+    let mut tunnel = HttpTunnel::new(client, &proxy, "target.example.com".to_string(), 443);
+    tunnel.connect().await
+}
+
+#[tokio::test]
+async fn http_connect_any_2xx_is_success() {
+    for status in ["200 OK", "201 Created", "204 No Content", "299 Whatever"] {
+        let response = format!("HTTP/1.1 {status}\r\nVia: proxy\r\n\r\n").into_bytes();
+        connect_with_response(response).await.unwrap_or_else(|e| panic!("{status}: {e}"));
+    }
+    let response = b"HTTP/1.0 200\r\n\r\n".to_vec();
+    connect_with_response(response).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_connect_non_2xx_fails() {
+    for (status, code) in [("199 Odd", 199), ("300 Multiple", 300), ("407 Auth", 407)] {
+        let response = format!("HTTP/1.1 {status}\r\n\r\n").into_bytes();
+        let err = connect_with_response(response).await.unwrap_err();
+        assert!(matches!(err, ConnectError::Http(HttpTunnelError::ConnectFailed(c)) if c == code), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn http_connect_eof_before_end_of_headers_is_an_error() {
+    for response in [
+        &b""[..],
+        b"HTTP/1.1 200 Connection established",
+        b"HTTP/1.1 200 Connection established\r\n",
+        b"HTTP/1.1 200 Connection established\r\nVia: proxy\r\n",
+        b"HTTP/1.1 200 Connection established\r\nVia: prox",
+    ] {
+        let result = connect_with_response(response.to_vec()).await;
+        assert!(result.is_err(), "{:?} must fail", String::from_utf8_lossy(response));
+    }
+}
+
+#[tokio::test]
+async fn http_connect_rejects_non_http_status_line() {
+    let err = connect_with_response(b"SSH-2.0-OpenSSH 200 x\r\n\r\n".to_vec()).await.unwrap_err();
+    assert!(matches!(err, ConnectError::Http(HttpTunnelError::InvalidResponse(_))), "{err:?}");
+}
+
+#[tokio::test]
+async fn http_connect_rejects_overlong_lines() {
+    let mut response = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+    response.extend(std::iter::repeat_n(b'a', 16 * 1024));
+    response.extend_from_slice(b"\r\n\r\n");
+    let err = connect_with_response(response).await.unwrap_err();
+    assert!(matches!(err, ConnectError::Http(HttpTunnelError::ResponseTooLarge)), "{err:?}");
+    // An endless status line without any newline must not be buffered forever.
+    let err = connect_with_response(vec![b'H'; 16 * 1024]).await.unwrap_err();
+    assert!(matches!(err, ConnectError::Http(HttpTunnelError::ResponseTooLarge)), "{err:?}");
+}
+
+#[tokio::test]
+async fn http_connect_rejects_too_many_headers() {
+    let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+    for i in 0..101 {
+        response.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    response.extend_from_slice(b"\r\n");
+    let err = connect_with_response(response).await.unwrap_err();
+    assert!(matches!(err, ConnectError::Http(HttpTunnelError::ResponseTooLarge)), "{err:?}");
+    // 100 headers are fine.
+    let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+    for i in 0..100 {
+        response.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+    }
+    response.extend_from_slice(b"\r\n");
+    connect_with_response(response).await.unwrap();
+}
+
+#[tokio::test]
+async fn http_connect_does_not_consume_tunnel_bytes() {
+    use tokio::io::AsyncReadExt;
+    let proxy = Proxy::from_url("http://proxy.example.com:8080").unwrap();
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut mock = MockServer::new(vec![b"HTTP/1.1 200 OK\r\n\r\nTUNNEL".to_vec()]);
+    let _server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        let mut rest = Vec::new();
+        let _ = server.read_to_end(&mut rest).await;
+    });
+    let mut tunnel = HttpTunnel::new(client, &proxy, "t.example".to_string(), 443);
+    tunnel.connect().await.unwrap();
+    let mut stream = tunnel.into_inner();
+    let mut buf = [0u8; 6];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"TUNNEL");
+}

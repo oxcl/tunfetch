@@ -5,7 +5,7 @@ pub enum ProxyScheme {
     Socks5,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Proxy {
     pub scheme: ProxyScheme,
     pub host: String,
@@ -14,9 +14,24 @@ pub struct Proxy {
     pub password: Option<String>,
 }
 
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Proxy URL errors. Messages never include the URL's userinfo (credentials).
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
-    #[error("invalid proxy scheme: {0}")]
+    /// The URL's scheme is not supported (the scheme only, or a placeholder
+    /// when it cannot be shown safely).
+    #[error("invalid proxy scheme: {0} (expected http://, https:// or socks5://)")]
     InvalidScheme(String),
 
     #[error("proxy URL has no host")]
@@ -38,20 +53,18 @@ impl Proxy {
         } else if let Some(s) = url.strip_prefix("http://") {
             (ProxyScheme::Http, s)
         } else {
-            return Err(ProxyError::InvalidScheme(url.to_string()));
+            return Err(ProxyError::InvalidScheme(describe_scheme(url)));
         };
 
-        // Ignore any path (e.g. a trailing slash)
-        let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
-
-        // Split off userinfo if present (the last '@' separates it from the host)
-        let (userinfo, host_part) = if let Some(at_idx) = rest.rfind('@') {
-            let userinfo = &rest[..at_idx];
-            let host_part = &rest[at_idx + 1..];
-            (Some(userinfo), host_part)
-        } else {
-            (None, rest)
+        // Split off userinfo: it ends at the last '@'. Credentials may contain
+        // unencoded '/', '?' or '#', so the authority only ends at the first of
+        // those that follows the userinfo (anything after it, e.g. a trailing
+        // slash, is ignored).
+        let (userinfo, after_userinfo) = match rest.rfind('@') {
+            Some(at_idx) => (Some(&rest[..at_idx]), &rest[at_idx + 1..]),
+            None => (None, rest),
         };
+        let host_part = after_userinfo.split(['/', '?', '#']).next().unwrap_or("");
 
         // Parse username:password from userinfo (percent-encoded in URLs)
         let (username, password) = match userinfo {
@@ -116,6 +129,21 @@ impl Proxy {
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
         Some(format!("Basic {encoded}"))
+    }
+}
+
+/// The scheme of an unsupported proxy URL, for error messages. Only a
+/// well-formed scheme is echoed, so credentials never end up in the message.
+fn describe_scheme(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, _))
+            if !scheme.is_empty()
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+        {
+            format!("\"{scheme}\"")
+        }
+        _ => "missing or malformed scheme".to_string(),
     }
 }
 
@@ -319,6 +347,65 @@ mod tests {
         assert_eq!(p.basic_authorization().as_deref(), Some("Basic dXNlcjo="));
         let p = Proxy::from_url("http://proxy.example.com:8080").unwrap();
         assert_eq!(p.basic_authorization(), None);
+    }
+
+    #[test]
+    fn unencoded_slash_question_hash_in_password() {
+        for (pass, url) in [
+            ("12/34", "http://alice:12/34@p.example:1080"),
+            ("a?b", "socks5://alice:a?b@p.example:1080"),
+            ("a#b", "http://alice:a#b@p.example:1080"),
+            ("x/y?z#w", "https://alice:x/y?z#w@p.example:1080/"),
+        ] {
+            let proxy = Proxy::from_url(url).unwrap();
+            assert_eq!(proxy.username.as_deref(), Some("alice"), "{url}");
+            assert_eq!(proxy.password.as_deref(), Some(pass), "{url}");
+            assert_eq!(proxy.host, "p.example", "{url}");
+            assert_eq!(proxy.port, 1080, "{url}");
+        }
+    }
+
+    #[test]
+    fn encoded_at_sign_and_slash_in_password() {
+        let proxy = Proxy::from_url("socks5://alice:p%40ss%2Fw@p.example:1080").unwrap();
+        assert_eq!(proxy.password.as_deref(), Some("p@ss/w"));
+        assert_eq!(proxy.host, "p.example");
+    }
+
+    #[test]
+    fn path_and_query_after_host_are_ignored() {
+        let proxy = Proxy::from_url("http://u:p@p.example:3128/some/path?x=1#frag").unwrap();
+        assert_eq!(proxy.host, "p.example");
+        assert_eq!(proxy.port, 3128);
+        assert_eq!(proxy.password.as_deref(), Some("p"));
+    }
+
+    #[test]
+    fn errors_never_echo_credentials() {
+        for url in [
+            "ftp://alice:hunter2@p.example:1080",
+            "alice:hunter2@p.example:1080",
+            "alice:hunter2@socks5://p.example:1080",
+            "socks5://alice:hunter2@p.example:notaport",
+            "socks5://alice:hunter2@:1080",
+            "http://alice:hunter2@p.example:99999",
+        ] {
+            let message = Proxy::from_url(url).unwrap_err().to_string();
+            assert!(!message.contains("hunter2"), "{url} -> {message}");
+            assert!(!message.contains("alice"), "{url} -> {message}");
+        }
+    }
+
+    #[test]
+    fn invalid_scheme_error_names_the_scheme() {
+        let message = Proxy::from_url("ftp://alice:hunter2@p.example:1080").unwrap_err().to_string();
+        assert!(message.contains("ftp"), "{message}");
+    }
+
+    #[test]
+    fn debug_output_redacts_password() {
+        let proxy = Proxy::from_url("http://alice:hunter2@p.example:1080").unwrap();
+        assert!(!format!("{proxy:?}").contains("hunter2"));
     }
 
     #[test]

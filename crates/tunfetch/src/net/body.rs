@@ -4,7 +4,8 @@
 //!   fires it from a JS `AbortSignal`).
 //! * [`ConnectionGuard`] keeps a connection's background task alive; dropping
 //!   it tears the connection down (which closes the socket).
-//! * [`ResponseBody`] streams (and decodes) a response body. It owns the
+//! * [`ResponseBody`] streams (and decodes, in bounded chunks of at most
+//!   [`MAX_DECODED_CHUNK`](super::decode::MAX_DECODED_CHUNK) bytes) a response body. It owns the
 //!   guard, so cancelling/dropping the body closes the connection, and it
 //!   fails with [`BodyError::Aborted`] once the abort signal fires.
 
@@ -162,6 +163,18 @@ where
         }
 
         loop {
+            // Drain decoded output (in bounded chunks) before reading more.
+            if let Some(decoder) = this.decoder.as_mut() {
+                match decoder.next_chunk() {
+                    Err(e) => return this.fail(e.into()),
+                    Ok(Some(chunk)) => return Poll::Ready(Some(Ok(chunk))),
+                    Ok(None) if decoder.is_done() => {
+                        this.release();
+                        return Poll::Ready(None);
+                    }
+                    Ok(None) => {} // needs more input
+                }
+            }
             let Some(inner) = this.inner.as_mut() else {
                 return Poll::Ready(None);
             };
@@ -172,29 +185,19 @@ where
                     let Ok(data) = frame.into_data() else {
                         continue; // trailers
                     };
-                    let chunk = match this.decoder.as_mut() {
-                        Some(decoder) => match decoder.decode(&data) {
-                            Ok(chunk) => chunk,
-                            Err(e) => return this.fail(e.into()),
-                        },
-                        None => data,
-                    };
-                    if !chunk.is_empty() {
-                        return Poll::Ready(Some(Ok(chunk)));
+                    match this.decoder.as_mut() {
+                        Some(decoder) => decoder.push(data),
+                        None if data.is_empty() => {}
+                        None => return Poll::Ready(Some(Ok(data))),
                     }
                 }
-                Poll::Ready(None) => {
-                    let rest = match this.decoder.as_mut().map(|d| d.finish()) {
-                        Some(Err(e)) => return this.fail(e.into()),
-                        Some(Ok(rest)) => rest,
-                        None => Bytes::new(),
-                    };
-                    this.release();
-                    if rest.is_empty() {
+                Poll::Ready(None) => match this.decoder.as_mut() {
+                    Some(decoder) => decoder.finish_input(),
+                    None => {
+                        this.release();
                         return Poll::Ready(None);
                     }
-                    return Poll::Ready(Some(Ok(rest)));
-                }
+                },
             }
         }
     }
@@ -203,7 +206,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::decode::tests::gzip;
+    use crate::net::decode::tests::{gzip, BROTLI_4MIB_OF_A};
+    use crate::net::decode::MAX_DECODED_CHUNK;
     use futures_util::StreamExt;
     use http_body_util::StreamBody;
 
@@ -251,6 +255,77 @@ mod tests {
         let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
         let b = ResponseBody::new(body(vec![Ok(a), Ok(rest)]), decoder, None, None);
         assert_eq!(collect(b).await.unwrap(), b"hello decoded world");
+    }
+
+    /// Collect every yielded chunk, asserting none exceeds the decode cap.
+    async fn collect_bounded<B>(mut b: ResponseBody<B>) -> Result<(usize, usize), BodyError>
+    where
+        B: Body<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Display,
+    {
+        let (mut total, mut chunks) = (0, 0);
+        while let Some(chunk) = b.next().await {
+            let chunk = chunk?;
+            assert!(!chunk.is_empty(), "empty chunks must not be yielded");
+            assert!(chunk.len() <= MAX_DECODED_CHUNK, "chunk of {} bytes exceeds the cap", chunk.len());
+            total += chunk.len();
+            chunks += 1;
+        }
+        Ok((total, chunks))
+    }
+
+    #[tokio::test]
+    async fn gzip_bomb_is_decoded_in_bounded_chunks() {
+        // ~4 KB of gzip that inflates to 4 MiB, delivered as a single frame.
+        let plain = vec![b'a'; 4 << 20];
+        let compressed = gzip(&plain);
+        assert!(compressed.len() < 64 * 1024);
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(&compressed)]), decoder, None, None);
+        let (total, chunks) = collect_bounded(b).await.unwrap();
+        assert_eq!(total, plain.len());
+        assert!(chunks >= plain.len() / MAX_DECODED_CHUNK);
+    }
+
+    #[tokio::test]
+    async fn brotli_bomb_is_decoded_in_bounded_chunks() {
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"br"[..]));
+        let b = ResponseBody::new(body(vec![Ok(BROTLI_4MIB_OF_A)]), decoder, None, None);
+        assert_eq!(collect_bounded(b).await.unwrap().0, 4 << 20);
+    }
+
+    #[tokio::test]
+    async fn bounded_gzip_decoding_with_many_small_frames() {
+        let plain: Vec<u8> = (0..300_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let compressed = gzip(&plain);
+        let frames: Vec<Result<&[u8], &str>> = compressed.chunks(7).map(Ok).collect();
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let mut b = ResponseBody::new(body(frames), decoder, None, None);
+        let mut out = Vec::new();
+        while let Some(chunk) = b.next().await {
+            let chunk = chunk.unwrap();
+            assert!(chunk.len() <= MAX_DECODED_CHUNK);
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(out, plain);
+    }
+
+    #[tokio::test]
+    async fn truncated_gzip_body_fails_stream() {
+        let compressed = gzip(&b"truncated body ".repeat(1000));
+        let cut = &compressed[..compressed.len() - 4];
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(cut)]), decoder, None, None);
+        assert!(matches!(collect(b).await, Err(BodyError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn empty_gzip_body_is_empty() {
+        let (guard, dropped) = connection_guard();
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![]), decoder, Some(guard), None);
+        assert_eq!(collect(b).await.unwrap(), b"");
+        dropped.await;
     }
 
     #[tokio::test]
