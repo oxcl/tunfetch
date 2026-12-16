@@ -183,61 +183,6 @@ fn target_from_relative_uri_is_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// prepare_request
-// ---------------------------------------------------------------------------
-
-fn request(uri: &str) -> http::Request<()> {
-    http::Request::builder().uri(uri).body(()).unwrap()
-}
-
-#[test]
-fn origin_form_strips_scheme_and_authority() {
-    let mut req = request("http://example.com/path?q=1");
-    prepare_request(&mut req, RequestForm::Origin, None);
-    assert_eq!(req.uri().to_string(), "/path?q=1");
-}
-
-#[test]
-fn origin_form_of_bare_host_is_slash() {
-    let mut req = request("https://example.com");
-    prepare_request(&mut req, RequestForm::Origin, None);
-    assert_eq!(req.uri().to_string(), "/");
-}
-
-#[test]
-fn origin_form_never_adds_proxy_authorization() {
-    let mut req = request("https://example.com/");
-    prepare_request(&mut req, RequestForm::Origin, Some("Basic abc"));
-    assert!(req.headers().get("proxy-authorization").is_none());
-}
-
-#[test]
-fn absolute_form_keeps_uri_and_adds_proxy_authorization() {
-    let mut req = request("http://example.com:8080/path?q=1");
-    prepare_request(&mut req, RequestForm::Absolute, Some("Basic dXNlcjpwYXNz"));
-    assert_eq!(req.uri().to_string(), "http://example.com:8080/path?q=1");
-    assert_eq!(req.headers()["proxy-authorization"], "Basic dXNlcjpwYXNz");
-}
-
-#[test]
-fn absolute_form_without_credentials_adds_no_header() {
-    let mut req = request("http://example.com/");
-    prepare_request(&mut req, RequestForm::Absolute, None);
-    assert!(req.headers().get("proxy-authorization").is_none());
-}
-
-#[test]
-fn absolute_form_keeps_explicit_proxy_authorization() {
-    let mut req = http::Request::builder()
-        .uri("http://example.com/")
-        .header("Proxy-Authorization", "Bearer mine")
-        .body(())
-        .unwrap();
-    prepare_request(&mut req, RequestForm::Absolute, Some("Basic other"));
-    assert_eq!(req.headers()["proxy-authorization"], "Bearer mine");
-}
-
-// ---------------------------------------------------------------------------
 // Socket hostnames
 // ---------------------------------------------------------------------------
 

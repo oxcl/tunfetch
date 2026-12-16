@@ -189,45 +189,6 @@ pub async fn open_connection(
     open_connection_with(&SocketDialer, target, opts).await
 }
 
-/// Adapt a request built with an absolute URI to the connection's request form:
-/// origin-form strips the URI down to path and query; absolute-form keeps it
-/// and adds `Proxy-Authorization` (unless the caller set one explicitly).
-pub fn prepare_request<B>(
-    request: &mut http::Request<B>,
-    form: RequestForm,
-    proxy_authorization: Option<&str>,
-) {
-    match form {
-        RequestForm::Origin => {
-            let path = request
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .filter(|pq| !pq.is_empty())
-                .unwrap_or("/");
-            let path = if path.starts_with('/') || path == "*" {
-                path.to_string()
-            } else {
-                format!("/{path}")
-            };
-            if let Ok(uri) = path.parse() {
-                *request.uri_mut() = uri;
-            }
-        }
-        RequestForm::Absolute => {
-            if let Some(value) = proxy_authorization {
-                if !request.headers().contains_key(http::header::PROXY_AUTHORIZATION) {
-                    if let Ok(value) = http::HeaderValue::from_str(value) {
-                        request
-                            .headers_mut()
-                            .insert(http::header::PROXY_AUTHORIZATION, value);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Dialer backed by Cloudflare's `connect()` (`cloudflare:sockets`).
 pub struct SocketDialer;
 

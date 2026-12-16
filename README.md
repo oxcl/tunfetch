@@ -77,9 +77,14 @@ Differences when a proxy is used:
 * A proxy that refuses a `CONNECT` tunnel (e.g. `407`) makes the request reject with a `TypeError`;
   for plain `http://` targets through an HTTP proxy, the proxy's response (e.g. `407`) is returned.
 * Non-ASCII hostnames in a redirect `Location` are rejected.
-* CPU cost: TLS runs inside WebAssembly instead of in the runtime, so HTTPS requests through a proxy
-  use noticeably more CPU time than native `fetch()` (tens of milliseconds per new TLS connection).
-  This fits easily in the Workers Paid plan limits but can exceed the Free plan's 10 ms CPU budget.
+* CPU cost: TLS runs inside WebAssembly instead of in the runtime, so requests through a proxy use
+  more CPU time than native `fetch()`. Measured on Cloudflare (`wrangler tail` CPU time, real proxy):
+  plain HTTP through a proxy ≈ 25 ms; an HTTPS request through a proxy ≈ 15–100 ms, depending on
+  whether the isolate is warm and can resume a cached TLS session (as low as ~3 ms when it can);
+  a 5 MB HTTPS download ≈ 230–340 ms. TLS client configs and sessions are cached per isolate, and
+  X25519 / ChaCha20-Poly1305 are preferred because they are the fastest choices without hardware
+  crypto. This fits easily in the Workers Paid plan limits but exceeds the Free plan's 10 ms CPU
+  budget for most HTTPS requests.
 
 ## ⚙️ How it works
 
