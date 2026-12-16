@@ -58,11 +58,37 @@ pub enum TlsError {
 /// The ALPN protocol we speak over TLS.
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
+/// ring's provider with its algorithms reordered for wasm, where every
+/// handshake and record is paid for in CPU time:
+///
+/// * key exchange: X25519 first (the group that gets the ClientHello key
+///   share). rustls' ring default puts P-384 first, whose generic 32-bit
+///   bignum code makes a handshake ~5x more expensive on wasm.
+/// * cipher suites: ChaCha20-Poly1305 first, then AES-128-GCM, then
+///   AES-256-GCM. Without AES instructions ring falls back to constant-time
+///   software AES and GHASH, ~6x slower per byte than ChaCha20-Poly1305
+///   (servers that honour client order pick ChaCha20, others still get AES).
+///
+/// The sets of suites and groups are unchanged; only their order differs.
 // ring is the provider that builds for wasm32-unknown-unknown; its deprecation
 // note is about missing post-quantum key exchange, which we accept.
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    use rustls::crypto::ring::{cipher_suite::*, default_provider, kx_group};
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    provider.cipher_suites = vec![
+        TLS13_CHACHA20_POLY1305_SHA256,
+        TLS13_AES_128_GCM_SHA256,
+        TLS13_AES_256_GCM_SHA384,
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    ];
+    Arc::new(provider)
 }
 
 /// rustls' default time provider uses `std::time::SystemTime`, which panics on
@@ -268,6 +294,7 @@ impl ServerCertVerifier for AcceptAnyServerCert {
 mod tests {
     use super::*;
     use crate::net::test_utils::{tls_accept, TestCa};
+    use rustls::{CipherSuite, NamedGroup};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// What the server observed about the handshake.
@@ -370,6 +397,59 @@ mod tests {
             reject_unauthorized: false,
         };
         assert!(client_config(&settings).is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // Algorithm preferences (CPU cost on wasm, see crypto_provider)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn x25519_is_the_preferred_key_exchange_group() {
+        // The first group gets the ClientHello key share. ring's P-384 runs
+        // on generic 32-bit bignum code on wasm and is several times slower.
+        let config = client_config(&TlsSettings::default()).unwrap();
+        let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            vec![NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1]
+        );
+    }
+
+    #[test]
+    fn chacha20_poly1305_is_preferred_over_aes_gcm() {
+        // Without AES instructions (wasm) ring's constant-time AES-GCM is
+        // ~6x slower than ChaCha20-Poly1305. Same suites as rustls' default,
+        // only reordered.
+        let config = client_config(&TlsSettings::default()).unwrap();
+        let suites: Vec<_> = config.crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            vec![
+                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS13_AES_128_GCM_SHA256,
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_negotiates_chacha20_with_a_client_order_server() {
+        let ca = TestCa::new("suite ca");
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let config = ca.server_config(&["suite.test"]);
+        let server_task = tokio::spawn(async move { tls_accept(server, config).await });
+        let tls = connect_tls(client, "suite.test", &trusting(&ca)).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        );
+        drop(server_task.await.unwrap());
     }
 
     #[test]
