@@ -4,12 +4,14 @@
 //! session (to an `https://` proxy, to an `https://` target, or both nested) is
 //! performed here, inside the wasm module.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::client::Resumption;
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::client::TlsStream;
@@ -126,8 +128,67 @@ fn parse_pem_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> 
     Ok(certs)
 }
 
+/// How many (settings, port) pairs keep a cached config (and session cache).
+const CONFIG_CACHE_CAPACITY: usize = 32;
+
+/// Number of servers (per config) whose TLS sessions are kept for resumption.
+const SESSION_CACHE_SERVERS: usize = 64;
+
+/// What a cached client config is specific to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigKey {
+    settings: TlsSettings,
+    port: u16,
+}
+
+thread_local! {
+    /// Most recently used first. Per isolate on Workers (wasm has one thread);
+    /// it holds only configuration and session secrets, never I/O objects.
+    static CONFIG_CACHE: RefCell<Vec<(ConfigKey, Arc<ClientConfig>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The rustls client config for TLS connections with `settings` to servers
+/// on `port`, cached (least recently used entries are evicted).
+///
+/// Reusing the config skips rebuilding the root store and, more importantly,
+/// keeps its session cache: repeat connections to a server resume their TLS
+/// session (TLS 1.3 PSK / TLS 1.2 tickets), which skips certificate-chain
+/// verification and, for TLS 1.2, the key exchange.
+///
+/// Sessions never cross settings: each distinct `TlsSettings` (CA list,
+/// `rejectUnauthorized`) has its own config and session cache, so a session
+/// accepted without verification, or trusted through an extra CA, is never
+/// resumed by a connection with stricter settings. rustls caches sessions by
+/// server name only; keying by port as well (like browsers do) keeps
+/// different servers on one host from using up each other's single-use
+/// TLS 1.3 tickets.
+pub fn client_config(settings: &TlsSettings, port: u16) -> Result<Arc<ClientConfig>, TlsError> {
+    let cached = CONFIG_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let pos = cache
+            .iter()
+            .position(|(key, _)| key.port == port && key.settings == *settings)?;
+        let entry = cache.remove(pos);
+        let config = entry.1.clone();
+        cache.insert(0, entry);
+        Some(config)
+    });
+    if let Some(config) = cached {
+        return Ok(config);
+    }
+
+    let config = build_client_config(settings)?;
+    CONFIG_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = ConfigKey { settings: settings.clone(), port };
+        cache.insert(0, (key, config.clone()));
+        cache.truncate(CONFIG_CACHE_CAPACITY);
+    });
+    Ok(config)
+}
+
 /// Build a rustls client config for the given settings.
-pub fn client_config(settings: &TlsSettings) -> Result<Arc<ClientConfig>, TlsError> {
+fn build_client_config(settings: &TlsSettings) -> Result<Arc<ClientConfig>, TlsError> {
     let provider = crypto_provider();
     let builder = ClientConfig::builder_with_details(provider.clone(), time_provider())
         .with_safe_default_protocol_versions()?;
@@ -152,6 +213,7 @@ pub fn client_config(settings: &TlsSettings) -> Result<Arc<ClientConfig>, TlsErr
     };
 
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    config.resumption = Resumption::in_memory_sessions(SESSION_CACHE_SERVERS);
     Ok(Arc::new(config))
 }
 
@@ -162,16 +224,17 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>, TlsError> {
     ServerName::try_from(bare.to_string()).map_err(|_| TlsError::InvalidServerName(host.into()))
 }
 
-/// Perform a TLS client handshake with `host` over `stream`.
+/// Perform a TLS client handshake with the server `host:port` over `stream`.
 pub async fn connect_tls<S>(
     stream: S,
     host: &str,
+    port: u16,
     settings: &TlsSettings,
 ) -> Result<ClientTlsStream<S>, TlsError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let config = client_config(settings)?;
+    let config = client_config(settings, port)?;
     let name = server_name(host)?;
     TlsConnector::from(config)
         .connect(name, stream)
@@ -331,7 +394,7 @@ mod tests {
             Some(view)
         });
 
-        let result = match connect_tls(client, host, settings).await {
+        let result = match connect_tls(client, host, 443, settings).await {
             Ok(mut tls) => {
                 let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
                 tls.write_all(b"ping").await.unwrap();
@@ -374,7 +437,7 @@ mod tests {
 
     #[test]
     fn default_config_builds_and_offers_http11() {
-        let config = client_config(&TlsSettings::default()).unwrap();
+        let config = client_config(&TlsSettings::default(), 443).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
@@ -385,7 +448,7 @@ mod tests {
             reject_unauthorized: true,
         };
         assert!(matches!(
-            client_config(&settings).unwrap_err(),
+            client_config(&settings, 443).unwrap_err(),
             TlsError::InvalidCa(_)
         ));
     }
@@ -396,7 +459,7 @@ mod tests {
             ca_pems: vec!["not a certificate".into()],
             reject_unauthorized: false,
         };
-        assert!(client_config(&settings).is_ok());
+        assert!(client_config(&settings, 443).is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -407,7 +470,7 @@ mod tests {
     fn x25519_is_the_preferred_key_exchange_group() {
         // The first group gets the ClientHello key share. ring's P-384 runs
         // on generic 32-bit bignum code on wasm and is several times slower.
-        let config = client_config(&TlsSettings::default()).unwrap();
+        let config = client_config(&TlsSettings::default(), 443).unwrap();
         let groups: Vec<_> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(
             groups,
@@ -420,7 +483,7 @@ mod tests {
         // Without AES instructions (wasm) ring's constant-time AES-GCM is
         // ~6x slower than ChaCha20-Poly1305. Same suites as rustls' default,
         // only reordered.
-        let config = client_config(&TlsSettings::default()).unwrap();
+        let config = client_config(&TlsSettings::default(), 443).unwrap();
         let suites: Vec<_> = config.crypto_provider().cipher_suites.iter().map(|s| s.suite()).collect();
         assert_eq!(
             suites,
@@ -444,12 +507,150 @@ mod tests {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let config = ca.server_config(&["suite.test"]);
         let server_task = tokio::spawn(async move { tls_accept(server, config).await });
-        let tls = connect_tls(client, "suite.test", &trusting(&ca)).await.unwrap();
+        let tls = connect_tls(client, "suite.test", 443, &trusting(&ca)).await.unwrap();
         assert_eq!(
             tls.get_ref().1.negotiated_cipher_suite().map(|s| s.suite()),
             Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
         );
         drop(server_task.await.unwrap());
+    }
+
+    // -----------------------------------------------------------------------
+    // Config cache and session resumption
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn config_is_cached_per_settings() {
+        let ca = TestCa::new("cache ca");
+        let a = client_config(&trusting(&ca), 443).unwrap();
+        let b = client_config(&trusting(&ca), 443).unwrap();
+        assert!(Arc::ptr_eq(&a, &b), "same settings must reuse the config");
+
+        let default = client_config(&TlsSettings::default(), 443).unwrap();
+        let insecure_a = client_config(&insecure(), 443).unwrap();
+        assert!(!Arc::ptr_eq(&a, &default));
+        assert!(!Arc::ptr_eq(&a, &insecure_a));
+        assert!(!Arc::ptr_eq(&default, &insecure_a));
+        assert!(Arc::ptr_eq(&insecure_a, &client_config(&insecure(), 443).unwrap()));
+    }
+
+    #[test]
+    fn config_is_cached_per_port() {
+        // Sessions (single-use TLS 1.3 tickets) are cached per server name;
+        // separate ports keep e.g. an https proxy and a target on the same
+        // host from consuming each other's tickets.
+        let a = client_config(&TlsSettings::default(), 443).unwrap();
+        let b = client_config(&TlsSettings::default(), 8443).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&b, &client_config(&TlsSettings::default(), 8443).unwrap()));
+    }
+
+    #[test]
+    fn config_cache_is_bounded() {
+        let first = TlsSettings { ca_pems: vec![TestCa::new("first").pem()], reject_unauthorized: true };
+        let config = client_config(&first, 443).unwrap();
+        for i in 0..CONFIG_CACHE_CAPACITY {
+            let s = TlsSettings { ca_pems: vec![TestCa::new(&format!("ca {i}")).pem()], reject_unauthorized: true };
+            client_config(&s, 443).unwrap();
+        }
+        CONFIG_CACHE.with(|c| assert_eq!(c.borrow().len(), CONFIG_CACHE_CAPACITY));
+        // The least recently used entry was evicted: a new config is built.
+        assert!(!Arc::ptr_eq(&config, &client_config(&first, 443).unwrap()));
+    }
+
+    #[test]
+    fn invalid_settings_are_not_cached() {
+        let settings = TlsSettings { ca_pems: vec!["not a certificate".into()], reject_unauthorized: true };
+        assert!(client_config(&settings, 443).is_err());
+        assert!(client_config(&settings, 443).is_err());
+        CONFIG_CACHE.with(|c| assert!(c.borrow().iter().all(|(k, _)| k.settings != settings)));
+    }
+
+    /// Handshake with `server_config` and report how the session was set up.
+    async fn handshake_kind(
+        server_config: Arc<rustls::ServerConfig>,
+        host: &str,
+        settings: &TlsSettings,
+    ) -> Result<rustls::HandshakeKind, TlsError> {
+        handshake_kind_on_port(server_config, host, 443, settings).await
+    }
+
+    async fn handshake_kind_on_port(
+        server_config: Arc<rustls::ServerConfig>,
+        host: &str,
+        port: u16,
+        settings: &TlsSettings,
+    ) -> Result<rustls::HandshakeKind, TlsError> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+            if let Ok(mut tls) = acceptor.accept(server).await {
+                // Send data so the client also reads the session tickets
+                // that follow the handshake.
+                let _ = tls.write_all(b"x").await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        let result = match connect_tls(client, host, port, settings).await {
+            Ok(mut tls) => {
+                let mut out = Vec::new();
+                tls.read_to_end(&mut out).await.unwrap();
+                Ok(tls.get_ref().1.handshake_kind().unwrap())
+            }
+            Err(e) => Err(e),
+        };
+        server_task.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn repeat_handshake_to_the_same_host_resumes_the_session() {
+        let ca = TestCa::new("resume ca");
+        let server = ca.server_config(&["resume.test"]);
+        let settings = trusting(&ca);
+        // (Full or FullWithHelloRetryRequest: rustls servers prefer P-384.)
+        let first = handshake_kind(server.clone(), "resume.test", &settings).await.unwrap();
+        assert_ne!(first, rustls::HandshakeKind::Resumed);
+        let second = handshake_kind(server, "resume.test", &settings).await.unwrap();
+        assert_eq!(second, rustls::HandshakeKind::Resumed);
+    }
+
+    #[tokio::test]
+    async fn servers_on_different_ports_of_a_host_resume_independently() {
+        let ca = TestCa::new("ports ca");
+        let settings = trusting(&ca);
+        let a = ca.server_config(&["ports.test"]);
+        let b = ca.server_config(&["ports.test"]);
+        let kind = |server: &Arc<rustls::ServerConfig>, port| {
+            handshake_kind_on_port(server.clone(), "ports.test", port, &settings)
+        };
+        assert_ne!(kind(&a, 1001).await.unwrap(), rustls::HandshakeKind::Resumed);
+        assert_ne!(kind(&b, 1002).await.unwrap(), rustls::HandshakeKind::Resumed);
+        assert_eq!(kind(&a, 1001).await.unwrap(), rustls::HandshakeKind::Resumed);
+        assert_eq!(kind(&b, 1002).await.unwrap(), rustls::HandshakeKind::Resumed);
+    }
+
+    #[tokio::test]
+    async fn session_from_an_unverified_handshake_is_not_reused_when_verifying() {
+        // rejectUnauthorized:false accepted an untrusted certificate; a later
+        // verifying request to the same host must not skip verification by
+        // resuming that session.
+        let ca = TestCa::new("untrusted ca");
+        let server = ca.server_config(&["mitm.test"]);
+        let kind = handshake_kind(server.clone(), "mitm.test", &insecure()).await.unwrap();
+        assert_ne!(kind, rustls::HandshakeKind::Resumed);
+        let err = handshake_kind(server, "mitm.test", &TlsSettings::default()).await.unwrap_err();
+        assert!(err.to_string().contains("UnknownIssuer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn session_trusted_via_a_custom_ca_is_not_reused_without_it() {
+        let ca = TestCa::new("custom ca");
+        let server = ca.server_config(&["custom.test"]);
+        handshake_kind(server.clone(), "custom.test", &trusting(&ca)).await.unwrap();
+        let other = TlsSettings { ca_pems: vec![TestCa::new("other").pem()], reject_unauthorized: true };
+        let err = handshake_kind(server, "custom.test", &other).await.unwrap_err();
+        assert!(err.to_string().contains("UnknownIssuer"), "{err}");
     }
 
     #[test]
@@ -588,7 +789,7 @@ mod tests {
             let (inner, _session) = tls.into_inner();
             drop(inner);
         });
-        let mut tls = connect_tls(client, "eof.test", &trusting(&ca)).await.unwrap();
+        let mut tls = connect_tls(client, "eof.test", 443, &trusting(&ca)).await.unwrap();
         let mut out = Vec::new();
         tls.read_to_end(&mut out).await.expect("EOF without close_notify must not be an error");
         assert_eq!(out, b"body until close");
@@ -612,8 +813,8 @@ mod tests {
             inner.shutdown().await.unwrap();
         });
 
-        let outer = connect_tls(client, "proxy.test", &trusting(&outer_ca)).await.unwrap();
-        let mut inner = connect_tls(outer, "target.test", &trusting(&inner_ca)).await.unwrap();
+        let outer = connect_tls(client, "proxy.test", 443, &trusting(&outer_ca)).await.unwrap();
+        let mut inner = connect_tls(outer, "target.test", 443, &trusting(&inner_ca)).await.unwrap();
         let mut got = Vec::new();
         inner.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"hello from inside");

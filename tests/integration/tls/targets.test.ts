@@ -94,4 +94,29 @@ describe.each(HTTPS_TARGET_MODES)("$name", (mode) => {
     const viaHttp = await fetch(`${HTTP}/bytes/102400?seed=7`);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array(await viaHttp.arrayBuffer()));
   });
+
+  // TLS sessions are cached per isolate for resumption; these requests run
+  // back to back so later ones can resume the earlier sessions.
+  it("repeat requests to the same target succeed (session resumption)", async () => {
+    for (let i = 0; i < 3; i++) {
+      const res = await go(`${HTTPS}/get?i=${i}`, { ca: CA });
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.args).toEqual({ i: String(i) });
+    }
+  });
+
+  it("a session accepted with rejectUnauthorized:false is not reused to skip verification", async () => {
+    const insecure = await go(`${HTTPS}/get`, { rejectUnauthorized: false });
+    expect(insecure.status).toBe(200);
+    await insecure.body?.cancel();
+    await expect(go(`${HTTPS}/get`, {})).rejects.toThrow(TypeError);
+  });
+
+  it("a session trusted via tls.ca is not reused without that CA", async () => {
+    const trusted = await go(`${HTTPS}/get`, { ca: CA });
+    expect(trusted.status).toBe(200);
+    await trusted.body?.cancel();
+    await expect(go(`${HTTPS}/get`, { ca: OTHER_CA })).rejects.toThrow(TypeError);
+  });
 });

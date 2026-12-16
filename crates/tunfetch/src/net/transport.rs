@@ -138,7 +138,7 @@ async fn dial<D: Dialer>(dialer: &D, host: &str, port: u16) -> Result<BoxIo, Con
 async fn tls_if_https(io: BoxIo, target: &Target, tls: &TlsSettings) -> Result<BoxIo, ConnectError> {
     match target.scheme {
         Scheme::Http => Ok(io),
-        Scheme::Https => Ok(Box::new(connect_tls(io, &target.host, tls).await?)),
+        Scheme::Https => Ok(Box::new(connect_tls(io, &target.host, target.port, tls).await?)),
     }
 }
 
@@ -161,7 +161,7 @@ pub async fn open_connection_with<D: Dialer>(
     let mut io = dial(dialer, proxy_host, proxy.port).await?;
 
     if matches!(proxy.scheme, ProxyScheme::Https) {
-        io = Box::new(connect_tls(io, proxy_host, &opts.proxy_tls).await?);
+        io = Box::new(connect_tls(io, proxy_host, proxy.port, &opts.proxy_tls).await?);
     }
 
     let http_proxy = matches!(proxy.scheme, ProxyScheme::Http | ProxyScheme::Https);
