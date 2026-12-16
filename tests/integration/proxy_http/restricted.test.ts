@@ -1,7 +1,10 @@
 import { describe, it, expect, inject } from "vitest";
-import { tunfetch } from "../../../crates/tunfetch/pkg/tunfetch";
+import { tunfetch } from "../support/tunfetch";
 
 const HTTPBIN_URL = inject("httpbinUrl");
+const HTTPSBIN_URL = inject("httpsbinUrl"); // port 18443: CONNECT denied
+const HTTPSBIN_443_URL = inject("httpsbin443Url"); // port 443: CONNECT allowed
+const CA = inject("testCaPem");
 const PROXY_URL = inject("httpProxyRestricted");
 
 describe("HTTP proxy - restricted CONNECT (only port 443 allowed)", () => {
@@ -13,13 +16,19 @@ describe("HTTP proxy - restricted CONNECT (only port 443 allowed)", () => {
   });
 
   it("CONNECT to port 443 is allowed", async () => {
-    // httpbin also listens on 443 (mapped to 18443 on host)
-    // Squid with host networking can reach localhost:443
-    // Note: this tests that CONNECT to 443 is not blocked
-    const res = await tunfetch(`https://localhost:443/get`, {
+    // httpbin's TLS port is also published on host port 443
+    const res = await tunfetch(`${HTTPSBIN_443_URL}/get`, {
       proxy: PROXY_URL,
+      tls: { ca: CA },
     });
-    // Even if TLS handshake fails (self-signed cert), the CONNECT itself should succeed
-    expect(res.status).toBeDefined();
+    expect(res.status).toBe(200);
+    const data = await res.json();
+    expect(data.url).toBe("https://localhost/get");
+  });
+
+  it("CONNECT to another port is denied and rejects with TypeError", async () => {
+    await expect(
+      tunfetch(`${HTTPSBIN_URL}/get`, { proxy: PROXY_URL, tls: { ca: CA } }),
+    ).rejects.toThrow(TypeError);
   });
 });
