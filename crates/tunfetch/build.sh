@@ -35,33 +35,50 @@ echo "Installing JS wrapper..."
 cp "$SCRIPT_DIR/js/tunfetch.js" "$PKG_DIR/tunfetch.js"
 cp "$SCRIPT_DIR/js/tunfetch.d.ts" "$PKG_DIR/tunfetch.d.ts"
 
+echo "Copying README and LICENSE..."
+cp "$SCRIPT_DIR/../../README.md" "$PKG_DIR/README.md"
+cp "$SCRIPT_DIR/../../LICENSE" "$PKG_DIR/LICENSE"
+
+# The npm version follows the crate version in Cargo.toml.
+VERSION=$(grep -m1 '^version' "$SCRIPT_DIR/Cargo.toml" | sed -E 's/.*"(.*)".*/\1/')
+
 # Update package.json to use the patched tunfetch.js as entry point
-echo "Updating package.json..."
-cat > "$PKG_DIR/package.json" << 'PKGJSON'
+echo "Updating package.json (version $VERSION)..."
+cat > "$PKG_DIR/package.json" << PKGJSON
 {
   "name": "tunfetch-wasm",
-  "type": "module",
-  "collaborators": [
-    "oxcl <oxcl@proton.me>"
-  ],
-  "description": "Drop-in fetch() replacement for Cloudflare Workers with SOCKS5 and HTTP proxy support built with Rust and WASM",
-  "version": "0.1.0",
-  "license": "LGPLv3",
+  "version": "$VERSION",
+  "description": "Drop-in fetch() replacement for Cloudflare Workers with HTTP, HTTPS and SOCKS5 proxy support and userland TLS, built with Rust and WebAssembly",
+  "keywords": ["cloudflare", "workers", "fetch", "proxy", "socks5", "http-proxy", "https-proxy", "tls", "wasm"],
+  "license": "LGPL-3.0-only",
+  "author": "oxcl <oxcl@proton.me>",
   "repository": {
     "type": "git",
-    "url": "https://github.com/oxcl/tunfetch"
+    "url": "git+https://github.com/oxcl/tunfetch.git"
+  },
+  "homepage": "https://github.com/oxcl/tunfetch#readme",
+  "bugs": "https://github.com/oxcl/tunfetch/issues",
+  "type": "module",
+  "main": "tunfetch.js",
+  "types": "tunfetch.d.ts",
+  "exports": {
+    ".": {
+      "types": "./tunfetch.d.ts",
+      "default": "./tunfetch.js"
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "tunfetch.js",
+    "tunfetch.d.ts",
     "tunfetch_wasm_cf.js",
     "tunfetch_wasm_bg.wasm",
     "tunfetch_wasm_bg.js",
     "tunfetch_wasm.d.ts",
-    "tunfetch.d.ts",
-    "snippets/"
+    "snippets/",
+    "README.md",
+    "LICENSE"
   ],
-  "main": "tunfetch.js",
-  "types": "tunfetch.d.ts",
   "sideEffects": [
     "./tunfetch.js",
     "./tunfetch_wasm_cf.js",
