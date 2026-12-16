@@ -20,5 +20,9 @@ export default defineConfig({
   test: {
     include: ["./**/*.test.ts"],
     globalSetup: [path.join(root, "./global-setup.ts")],
+    // Every suite runs for several modes (proxied TLS, TLS-in-TLS) and some
+    // cases hit httpbin's /delay endpoints; the 5s default is too tight.
+    testTimeout: 15_000,
+    hookTimeout: 30_000,
   },
 });
