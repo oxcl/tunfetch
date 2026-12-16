@@ -11,6 +11,9 @@ use super::host::parse_ip;
 use super::proxy::Proxy;
 use super::tunnel::Tunnel;
 
+const METHOD_NO_AUTH: u8 = 0x00;
+const METHOD_USER_PASS: u8 = 0x02;
+
 /// A SOCKS5 tunnel that performs the SOCKS5 handshake over an existing stream.
 pub struct Socks5Tunnel<'a, S> {
     stream: S,
@@ -46,12 +49,33 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Tunnel for Soc
 impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'a, S> {
     /// Perform the SOCKS5 handshake and CONNECT to the target.
     async fn do_connect(&mut self) -> Result<(), Socks5Error> {
+        let credentials = self.credentials()?;
         let method = self.greeting().await?;
-        if method == 0x02 {
-            self.authenticate().await?;
+        match (method, credentials) {
+            (METHOD_NO_AUTH, _) => {}
+            (METHOD_USER_PASS, Some((username, password))) => {
+                self.authenticate(username, password).await?
+            }
+            (other, _) => return Err(Socks5Error::UnexpectedMethod(other)),
         }
         self.connect_request().await?;
         Ok(())
+    }
+
+    /// The username/password to offer (RFC 1929), validated before anything
+    /// is sent: each must fit in a one-byte length.
+    fn credentials(&self) -> Result<Option<(&'a str, &'a str)>, Socks5Error> {
+        let proxy: &'a Proxy = self.proxy;
+        let Some(username) = proxy.username.as_deref() else {
+            return Ok(None);
+        };
+        let password = proxy.password.as_deref().unwrap_or("");
+        for (field, value) in [("username", username), ("password", password)] {
+            if value.len() > 255 {
+                return Err(Socks5Error::CredentialsTooLong { field, len: value.len() });
+            }
+        }
+        Ok(Some((username, password)))
     }
 
     /// Send the SOCKS5 greeting and receive the server's chosen method.
@@ -59,9 +83,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
         // Build greeting: [0x05, nmethods, methods...]
         let mut greeting = vec![0x05];
         if self.proxy.username.is_some() {
-            greeting.extend_from_slice(&[0x02, 0x00, 0x02]); // no-auth + user/pass
+            greeting.extend_from_slice(&[0x02, METHOD_NO_AUTH, METHOD_USER_PASS]);
         } else {
-            greeting.extend_from_slice(&[0x01, 0x00]); // no-auth only
+            greeting.extend_from_slice(&[0x01, METHOD_NO_AUTH]);
         }
         self.stream.write_all(&greeting).await?;
 
@@ -80,10 +104,8 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
     }
 
     /// Perform username/password authentication (RFC 1929).
-    async fn authenticate(&mut self) -> Result<(), Socks5Error> {
-        let username = self.proxy.username.as_deref().unwrap_or("");
-        let password = self.proxy.password.as_deref().unwrap_or("");
-
+    async fn authenticate(&mut self, username: &str, password: &str) -> Result<(), Socks5Error> {
+        // Lengths were checked by `credentials()`.
         let mut auth = vec![0x01]; // auth version
         auth.push(username.len() as u8);
         auth.extend_from_slice(username.as_bytes());
@@ -95,6 +117,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
         let mut resp = [0u8; 2];
         self.stream.read_exact(&mut resp).await?;
 
+        if resp[0] != 0x01 {
+            return Err(Socks5Error::InvalidAuthVersion(resp[0]));
+        }
         if resp[1] != 0x00 {
             return Err(Socks5Error::AuthFailed);
         }
@@ -133,6 +158,9 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
         let mut header = [0u8; 4];
         self.stream.read_exact(&mut header).await?;
 
+        if header[0] != 0x05 {
+            return Err(Socks5Error::InvalidVersion(header[0]));
+        }
         if header[1] != 0x00 {
             return Err(Socks5Error::ConnectFailed(header[1]));
         }
@@ -157,9 +185,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
                 let mut addr = [0u8; 18];
                 self.stream.read_exact(&mut addr).await?;
             }
-            _ => {
-                return Err(Socks5Error::ConnectFailed(header[1]));
-            }
+            other => return Err(Socks5Error::InvalidAddressType(other)),
         }
 
         Ok(())

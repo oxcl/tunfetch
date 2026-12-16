@@ -56,33 +56,35 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpTunnel<'a,
 
         self.stream.write_all(request.as_bytes()).await?;
 
-        // Read the response status line
+        // Status line, e.g. "HTTP/1.1 200 Connection established".
         let status_line = read_line(&mut self.stream).await?;
+        let status_line = String::from_utf8_lossy(&status_line);
         let status_str = status_line.trim();
-
-        // Parse "HTTP/1.1 200 Connection established"
-        let status_code = status_str
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
+        let mut parts = status_str.split_whitespace();
+        let status_code = parts
+            .next()
+            .filter(|version| version.starts_with("HTTP/"))
+            .and(parts.next())
+            .filter(|code| code.len() == 3)
+            .and_then(|code| code.parse::<u16>().ok())
             .ok_or_else(|| HttpTunnelError::InvalidResponse(status_str.to_string()))?;
 
-        if status_code != 200 {
-            // Read remaining headers until empty line
-            loop {
-                let line = read_line(&mut self.stream).await?;
-                if line.trim().is_empty() {
-                    break;
-                }
-            }
+        if !(200..300).contains(&status_code) {
+            // The tunnel is discarded, so the rest of the response is not read.
             return Err(HttpTunnelError::ConnectFailed(status_code));
         }
 
-        // Read remaining headers until empty line
+        // Skip the headers up to the blank line. The response is read byte by
+        // byte so no tunnelled data is consumed.
+        let mut headers = 0;
         loop {
             let line = read_line(&mut self.stream).await?;
-            if line.trim().is_empty() {
+            if line.trim_ascii().is_empty() {
                 break;
+            }
+            headers += 1;
+            if headers > MAX_HEADERS {
+                return Err(HttpTunnelError::ResponseTooLarge);
             }
         }
 
@@ -90,23 +92,33 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpTunnel<'a,
     }
 }
 
-/// Read a single line from the stream (terminated by \n).
-async fn read_line<S: tokio::io::AsyncRead + Unpin>(
-    stream: &mut S,
-) -> Result<String, std::io::Error> {
+/// Longest accepted CONNECT response line (status line or header).
+const MAX_LINE: usize = 8 * 1024;
+/// Most headers accepted in a CONNECT response.
+const MAX_HEADERS: usize = 100;
+
+/// Read a single line (terminated by `\n`) of at most [`MAX_LINE`] bytes.
+/// End of stream before the line terminator is an error.
+async fn read_line<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, HttpTunnelError> {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     loop {
-        let n = stream.read(&mut byte).await?;
-        if n == 0 {
-            break;
+        if stream.read(&mut byte).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "proxy closed the connection during the CONNECT response",
+            )
+            .into());
         }
-        buf.push(byte[0]);
         if byte[0] == b'\n' {
             break;
         }
+        if buf.len() == MAX_LINE {
+            return Err(HttpTunnelError::ResponseTooLarge);
+        }
+        buf.push(byte[0]);
     }
-    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    Ok(buf)
 }
 
 #[cfg(test)]

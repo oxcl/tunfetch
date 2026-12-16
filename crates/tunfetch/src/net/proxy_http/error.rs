@@ -9,6 +9,10 @@ pub enum HttpTunnelError {
     #[error("invalid response: {0}")]
     InvalidResponse(String),
 
+    /// The CONNECT response exceeded the line length or header count limits.
+    #[error("CONNECT response too large")]
+    ResponseTooLarge,
+
     /// An I/O error occurred.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

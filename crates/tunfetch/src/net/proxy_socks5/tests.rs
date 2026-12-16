@@ -294,3 +294,115 @@ async fn socks5_domain_too_long_is_rejected() {
     let err = tunnel.connect().await.unwrap_err();
     assert!(matches!(err, ConnectError::Socks5(Socks5Error::HostTooLong(_))));
 }
+
+// -----------------------------------------------------------------------
+// Protocol validation
+// -----------------------------------------------------------------------
+
+/// Run a handshake against canned server responses; returns the result and
+/// the bytes the client sent.
+async fn socks5_handshake(proxy_url: &str, responses: Vec<Vec<u8>>) -> (Result<(), ConnectError>, Vec<u8>) {
+    let proxy = Proxy::from_url(proxy_url).unwrap();
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut mock = MockServer::new(responses);
+    let server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        // Signal EOF (so a client waiting for more replies fails instead of
+        // hanging), then collect whatever else the client sends.
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut server).await;
+        let mut rest = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut server, &mut rest).await;
+        let mut data = mock.client_data().to_vec();
+        data.extend(rest);
+        data
+    });
+    let mut tunnel = Socks5Tunnel::new(client, &proxy, "target.example.com".to_string(), 443);
+    let result = tunnel.connect().await;
+    drop(tunnel);
+    (result, server_task.await.unwrap())
+}
+
+const CONNECT_OK: [u8; 10] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+
+#[tokio::test]
+async fn socks5_overlong_credentials_are_rejected_before_sending() {
+    let long = "u".repeat(256);
+    for url in [
+        format!("socks5://{long}:pass@proxy.example.com:1080"),
+        format!("socks5://user:{long}@proxy.example.com:1080"),
+    ] {
+        let (result, sent) = socks5_handshake(&url, vec![]).await;
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, ConnectError::Socks5(Socks5Error::CredentialsTooLong { .. })),
+            "{err:?}"
+        );
+        assert!(sent.is_empty(), "nothing must be sent: {sent:?}");
+        assert!(!err.to_string().contains(&long));
+    }
+}
+
+#[tokio::test]
+async fn socks5_255_byte_credentials_are_accepted() {
+    let max = "p".repeat(255);
+    let url = format!("socks5://{max}:{max}@proxy.example.com:1080");
+    let (result, sent) =
+        socks5_handshake(&url, vec![vec![0x05, 0x02], vec![0x01, 0x00], CONNECT_OK.to_vec()]).await;
+    result.unwrap();
+    assert_eq!(sent[4], 0x01);
+    assert_eq!(sent[5], 255);
+    assert_eq!(sent[5 + 1 + 255], 255);
+}
+
+#[tokio::test]
+async fn socks5_method_not_offered_is_rejected() {
+    // No credentials: only 0x00 was offered, the server picks user/pass.
+    let (result, _) = socks5_handshake("socks5://proxy.example.com:1080", vec![vec![0x05, 0x02]]).await;
+    assert!(matches!(result, Err(ConnectError::Socks5(Socks5Error::UnexpectedMethod(0x02)))), "{result:?}");
+    // GSSAPI was never offered.
+    let (result, _) =
+        socks5_handshake("socks5://u:p@proxy.example.com:1080", vec![vec![0x05, 0x01]]).await;
+    assert!(matches!(result, Err(ConnectError::Socks5(Socks5Error::UnexpectedMethod(0x01)))), "{result:?}");
+}
+
+#[tokio::test]
+async fn socks5_auth_reply_version_is_checked() {
+    let (result, _) = socks5_handshake(
+        "socks5://u:p@proxy.example.com:1080",
+        vec![vec![0x05, 0x02], vec![0x05, 0x00]],
+    )
+    .await;
+    assert!(matches!(result, Err(ConnectError::Socks5(Socks5Error::InvalidAuthVersion(0x05)))), "{result:?}");
+}
+
+#[tokio::test]
+async fn socks5_connect_reply_version_is_checked() {
+    let mut reply = CONNECT_OK;
+    reply[0] = 0x04;
+    let (result, _) =
+        socks5_handshake("socks5://proxy.example.com:1080", vec![vec![0x05, 0x00], reply.to_vec()]).await;
+    assert!(matches!(result, Err(ConnectError::Socks5(Socks5Error::InvalidVersion(0x04)))), "{result:?}");
+}
+
+#[tokio::test]
+async fn socks5_unknown_reply_address_type_is_a_protocol_error() {
+    let mut reply = CONNECT_OK;
+    reply[3] = 0x07;
+    let (result, _) =
+        socks5_handshake("socks5://proxy.example.com:1080", vec![vec![0x05, 0x00], reply.to_vec()]).await;
+    let err = result.unwrap_err();
+    assert!(matches!(err, ConnectError::Socks5(Socks5Error::InvalidAddressType(0x07))), "{err:?}");
+    assert!(!err.to_string().contains("code 0"));
+}
+
+#[tokio::test]
+async fn socks5_domain_and_ipv6_reply_addresses_are_consumed() {
+    for reply in [
+        [&[0x05, 0x00, 0x00, 0x03, 3][..], b"abc", &[0, 80]].concat(),
+        [&[0x05, 0x00, 0x00, 0x04][..], &[0; 16], &[0, 80]].concat(),
+    ] {
+        let (result, _) =
+            socks5_handshake("socks5://proxy.example.com:1080", vec![vec![0x05, 0x00], reply]).await;
+        result.unwrap();
+    }
+}

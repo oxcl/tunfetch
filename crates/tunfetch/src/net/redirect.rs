@@ -84,7 +84,10 @@ pub fn next_action(
     }
 
     if !req.url.same_origin(&next_url) {
+        // The spec (and workerd) strip only Authorization; Proxy-Authorization
+        // is stripped too so credentials never follow a cross-origin hop.
         next.remove_header("authorization");
+        next.remove_header("proxy-authorization");
     }
 
     next.url = next_url;
@@ -285,6 +288,18 @@ mod tests {
         // scheme change is cross-origin too
         let next = follow(&r, 307, "https://localhost:1/ok");
         assert!(next.header("authorization").is_none());
+    }
+
+    #[test]
+    fn cross_origin_strips_proxy_authorization_too() {
+        let mut r = req("GET", "http://a.com/", None, "follow");
+        r.headers.push(("proxy-authorization".parse().unwrap(), "Basic c2VjcmV0".parse().unwrap()));
+        let next = follow(&r, 302, "http://b.com/");
+        assert!(next.header("proxy-authorization").is_none());
+        assert!(next.header("authorization").is_none());
+        assert!(next.header("cookie").is_some());
+        // same origin keeps it
+        assert!(follow(&r, 302, "/x").header("proxy-authorization").is_some());
     }
 
     #[test]

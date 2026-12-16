@@ -130,6 +130,12 @@ pub fn latin1_string(bytes: &[u8]) -> String {
 /// `form` selects origin-form vs absolute-form request target;
 /// `proxy_authorization` adds a `Proxy-Authorization` header (absolute-form
 /// requests through an authenticating HTTP proxy).
+///
+/// A user supplied `Proxy-Authorization` header is only forwarded on
+/// absolute-form requests (i.e. to a plain HTTP proxy) and only when the proxy
+/// URL carries no credentials of its own. Origin-form requests reach the
+/// origin server itself (directly or through a tunnel), so proxy credentials
+/// are never sent there.
 pub fn build_http_request(
     req: &FetchRequest,
     form: RequestForm,
@@ -140,6 +146,9 @@ pub fn build_http_request(
         RequestForm::Absolute => req.url.absolute_form(),
     };
 
+    // Proxy credentials only ever go to an HTTP proxy (absolute-form).
+    let proxy_authorization = proxy_authorization.filter(|_| form == RequestForm::Absolute);
+
     let mut builder = http::Request::builder()
         .method(req.method.clone())
         .uri(target)
@@ -149,7 +158,7 @@ pub fn build_http_request(
         if CONTROLLED_HEADERS.contains(&name.as_str()) {
             continue;
         }
-        if proxy_authorization.is_some() && name == http::header::PROXY_AUTHORIZATION {
+        if name == http::header::PROXY_AUTHORIZATION && (proxy_authorization.is_some() || form == RequestForm::Origin) {
             continue;
         }
         builder = builder.header(name, value);
@@ -291,6 +300,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(header(&r, "proxy-authorization"), ["Basic dXNlcjpwYXNz"]);
+    }
+
+    #[test]
+    fn user_proxy_authorization_is_never_sent_in_origin_form() {
+        // Origin-form requests go to the origin (direct, or through a CONNECT /
+        // SOCKS tunnel): proxy credentials must never leak there.
+        for creds in [None, Some("Basic dXNlcjpwYXNz")] {
+            let r = build_http_request(
+                &req("http://a.com/", "GET", &[("Proxy-Authorization", "Basic c2VjcmV0"), ("x-a", "1")], None),
+                RequestForm::Origin,
+                creds,
+            )
+            .unwrap();
+            assert!(header(&r, "proxy-authorization").is_empty(), "{creds:?}");
+            assert_eq!(header(&r, "x-a"), ["1"]);
+        }
+    }
+
+    #[test]
+    fn user_proxy_authorization_kept_in_absolute_form_without_proxy_credentials() {
+        let r = build_http_request(
+            &req("http://a.com/", "GET", &[("proxy-authorization", "Bearer mine")], None),
+            RequestForm::Absolute,
+            None,
+        )
+        .unwrap();
+        assert_eq!(header(&r, "proxy-authorization"), ["Bearer mine"]);
     }
 
     #[test]
