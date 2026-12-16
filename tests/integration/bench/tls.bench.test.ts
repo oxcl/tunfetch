@@ -119,8 +119,18 @@ describe("bench: bulk transfer", () => {
         headers: { "content-type": "text/plain" },
         body: payload,
       });
-      const body = await res.arrayBuffer();
+      let chunks = 0;
+      let size = 0;
+      const reader = res.body!.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks++;
+        size += value.byteLength;
+      }
+      const body = { byteLength: size };
       samples.push(now() - t0);
+      if (i === 0) console.log(`BENCH ${name}: ${chunks} body chunks, avg ${(size / chunks / 1024).toFixed(1)} KiB`);
       expect(res.status).toBe(200);
       down = body.byteLength;
     }
@@ -134,6 +144,7 @@ describe("bench: bulk transfer", () => {
   }
 
   it("socks5 bulk http vs https", async () => {
+    await bulk("bulk native fetch -> http (ref)", HTTP, {});
     const http = await bulk("bulk socks5 -> http", HTTP, { proxy: SOCKS });
     const https = await bulk("bulk socks5 -> https(ECDSA)", HTTPS_EC, { proxy: SOCKS, tls: { ca: CA } });
     const mb = (2 * BULK_BYTES) / 1e6;
