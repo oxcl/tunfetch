@@ -29,7 +29,9 @@ describe.each(MODES)("$name", (mode) => {
     });
 
     it("receives data in chunks (not a single monolithic read)", async () => {
-      const res = await mode.fetch(`${BASE}/stream-bytes/8192`);
+      // 64 KB is more than one TLS record (16 KB), so even a TLS route that
+      // coalesces small chunks must deliver several reads
+      const res = await mode.fetch(`${BASE}/stream-bytes/65536?chunk_size=1024`);
       expect(res.status).toBe(200);
 
       const reader = res.body!.getReader();
@@ -41,7 +43,7 @@ describe.each(MODES)("$name", (mode) => {
         chunkSizes.push(value.length);
       }
 
-      // With 8192 bytes we should get multiple chunks
+      // With 64 KB we should get multiple chunks
       expect(chunkSizes.length).toBeGreaterThan(1);
     });
 

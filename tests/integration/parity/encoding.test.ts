@@ -18,15 +18,31 @@ async function encodedResponse(res: Response) {
   } catch {
     json = "not json (still encoded?)";
   }
-  return { status: res.status, ...pickHeaders(res, H), size: buf.byteLength > 0, json };
+  const headers = pickHeaders(res, H);
+  const length = headers["content-length"];
+  return {
+    status: res.status,
+    ...headers,
+    // the compressed size depends on the echoed request (route specific), so
+    // only record whether Content-Length is there and describes the body as read
+    "content-length": length === null ? null : "<present>",
+    contentLengthMatchesBody: length === null ? null : Number(length) === buf.byteLength,
+    json,
+  };
 }
 
 runParity([
   parityCase("gzip response", async ({ fetch, base }) => encodedResponse(await fetch(`${base}/gzip`)), {
-    native: (o) => expect(o.value).toMatchObject({ "content-encoding": "gzip", json: { gzipped: true } }),
+    native: (o) =>
+      expect(o.value).toMatchObject({ "content-encoding": "gzip", contentLengthMatchesBody: false, json: { gzipped: true } }),
   }),
   parityCase("deflate response", async ({ fetch, base }) => encodedResponse(await fetch(`${base}/deflate`)), {
-    native: (o) => expect(o.value).toMatchObject({ "content-encoding": "deflate", json: "not json (still encoded?)" }),
+    native: (o) =>
+      expect(o.value).toMatchObject({
+        "content-encoding": "deflate",
+        contentLengthMatchesBody: true,
+        json: "not json (still encoded?)",
+      }),
   }),
   parityCase("brotli response", async ({ fetch, base }) => encodedResponse(await fetch(`${base}/brotli`)), {
     native: (o) => expect(o.value).toMatchObject({ "content-encoding": "br", json: { brotli: true } }),

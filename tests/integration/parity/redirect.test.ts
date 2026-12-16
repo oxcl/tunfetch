@@ -69,11 +69,34 @@ runParity([
     { native: (o) => expect(o.rejected?.isTypeError).toBe(true) },
   ),
 
-  parityCase("redirect 'error' with a non-redirecting URL (workerd: TypeError too)", async ({ fetch, base }) => {
-    const res = await fetch(`${base}/get`, { redirect: "error" });
-    await res.arrayBuffer();
-    return responseProps(res);
-  }),
+  // ...but the core implements the spec (as the brief asks): a non-redirect
+  // response is returned normally. Only the delegating `direct` mode keeps
+  // workerd's TypeError.
+  parityCase(
+    "redirect 'error' with a non-redirecting URL",
+    async ({ fetch, base }) => {
+      const res = await fetch(`${base}/get`, { redirect: "error" });
+      await res.arrayBuffer();
+      return responseProps(res);
+    },
+    {
+      native: (o) => expect(o.rejected?.isTypeError).toBe(true),
+      expectFor: (mode) =>
+        mode.kind === "direct"
+          ? undefined
+          : {
+              value: {
+                status: 200,
+                statusText: "OK",
+                ok: true,
+                url: "<base>/get",
+                redirected: false,
+                type: "default",
+                isResponse: true,
+              },
+            },
+    },
+  ),
 
   parityCase("20 redirects are followed", async ({ fetch, base }) => {
     const res = await fetch(`${base}/redirect/20`);
