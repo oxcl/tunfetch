@@ -1,0 +1,7 @@
+{
+  "name": "tunfetch-real-world-check",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "dependencies": { "tunfetch-wasm": "file:../../crates/tunfetch/pkg" }
+}
