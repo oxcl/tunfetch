@@ -411,7 +411,8 @@ mod tests {
             assert_eq!(r.request_line(), "GET /final HTTP/1.1");
             assert!(r.body.is_empty());
             assert!(r.header("content-length").is_empty());
-            assert!(r.header("content-type").is_empty());
+            // workerd keeps Content-Type on the rewritten GET.
+            assert_eq!(r.header("content-type"), ["text/plain"]);
             assert_eq!(r.header("x-keep"), ["1"]);
         });
     }

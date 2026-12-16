@@ -100,7 +100,10 @@ impl HttpUrl {
     /// Absolute-form request target (used for plain-HTTP requests sent to an
     /// HTTP proxy without CONNECT).
     pub fn absolute_form(&self) -> String {
-        self.0.to_string()
+        let mut url = self.0.clone();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url.to_string()
     }
 
     /// Whether both URLs have the same origin (scheme, host, port).
@@ -190,6 +193,14 @@ mod tests {
     #[test]
     fn absolute_form_is_full_url_without_fragment() {
         assert_eq!(u("http://a.com:81/p?x#f").absolute_form(), "http://a.com:81/p?x");
+    }
+
+    #[test]
+    fn absolute_form_never_carries_url_credentials() {
+        // Workers fetch() never sends URL userinfo; it must not leak to the
+        // proxy either (squid would even turn it into an Authorization header).
+        assert_eq!(u("http://user:pass@a.com/p").absolute_form(), "http://a.com/p");
+        assert_eq!(u("http://user@a.com/").absolute_form(), "http://a.com/");
     }
 
     #[test]

@@ -32,7 +32,9 @@ async function encodedResponse(res: Response) {
 }
 
 runParity([
-  parityCase("gzip response", async ({ fetch, base }) => encodedResponse(await fetch(`${base}/gzip`)), {
+  // X-Pad makes the echoed JSON compressible: for a tiny echo the gzip size can
+  // coincide with the decoded size, which would defeat contentLengthMatchesBody.
+  parityCase("gzip response", async ({ fetch, base }) => encodedResponse(await fetch(`${base}/gzip`, { headers: { "X-Pad": "a".repeat(400) } })), {
     native: (o) =>
       expect(o.value).toMatchObject({ "content-encoding": "gzip", contentLengthMatchesBody: false, json: { gzipped: true } }),
   }),

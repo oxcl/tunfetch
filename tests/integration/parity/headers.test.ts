@@ -52,10 +52,21 @@ runParity([
     return echo(res, ["User-Agent", "Accept", "Authorization"]);
   }),
 
-  parityCase("default request headers", async ({ fetch, base }) => {
-    const res = await fetch(`${base}/anything`);
-    return echo(res, ["User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Content-Type", "Content-Length"]);
-  }),
+  parityCase(
+    "default request headers",
+    async ({ fetch, base }) => {
+      const res = await fetch(`${base}/anything`);
+      return echo(res, ["User-Agent", "Accept", "Accept-Encoding", "Accept-Language", "Content-Type", "Content-Length"]);
+    },
+    {
+      // gost (Go) adds its own User-Agent when it forwards an absolute-form
+      // request that has none; tunfetch itself sends no User-Agent.
+      expectFor: (mode, native: any) =>
+        mode.kind === "https-proxy" && mode.target === "http"
+          ? { value: { ...native.value, headers: { ...native.value.headers, "user-agent": "Go-http-client/1.1" } } }
+          : undefined,
+    },
+  ),
 
   parityCase("response header lookup is case-insensitive", async ({ fetch, base }) => {
     const res = await fetch(`${base}/response-headers?X-Mixed-Case=Value`);
@@ -79,7 +90,14 @@ runParity([
         setCookie: res.headers.getSetCookie().sort(),
       };
     },
-    { native: (o) => expect(o.value.setCookie).toHaveLength(3) },
+    {
+      native: (o) => expect(o.value.setCookie).toHaveLength(3),
+      // httpbin marks cookies Secure when the request came in over https
+      expectFor: (mode, native: any) =>
+        mode.target === "https"
+          ? { value: { ...native.value, setCookie: native.value.setCookie.map((c: string) => c.replace("; Path=", "; Secure; Path=")) } }
+          : undefined,
+    },
   ),
 
   parityCase("repeated response header is comma-joined by get()", async ({ fetch, base }) => {

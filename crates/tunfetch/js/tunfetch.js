@@ -106,8 +106,20 @@ export async function tunfetch(input, init) {
     if (result.body) result.body.cancel().catch(() => {});
     throw toTypeError(err);
   }
-  Object.defineProperty(response, "url", { value: result.url, enumerable: true });
-  Object.defineProperty(response, "redirected", { value: result.redirected, enumerable: true });
+  return withUrl(response, result.url, result.redirected);
+}
+
+// Response.url / redirected can't be set through the constructor: define them
+// on the instance, and keep them on clones.
+function withUrl(response, url, redirected) {
+  const clone = response.clone;
+  Object.defineProperty(response, "url", { value: url, enumerable: true });
+  Object.defineProperty(response, "redirected", { value: redirected, enumerable: true });
+  Object.defineProperty(response, "clone", {
+    value: function () {
+      return withUrl(clone.call(this), url, redirected);
+    },
+  });
   return response;
 }
 

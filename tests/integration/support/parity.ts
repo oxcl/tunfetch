@@ -118,6 +118,19 @@ export function parityCase(name: string, run: Run, options: CaseOptions = {}): C
   return { name, run, ...options };
 }
 
+/** Plain-http targets through the squid HTTP proxy are forwarded by squid. */
+export const squidForwards = (mode: Mode) => mode.kind === "http-proxy" && mode.target === "http";
+
+function maskStatusText(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(maskStatusText);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(
+      Object.entries(v).map(([k, x]) => [k, k === "statusText" && typeof x === "string" ? "<set by proxy>" : maskStatusText(x)]),
+    );
+  }
+  return v;
+}
+
 /**
  * Registers the cases: one native-behaviour test per case, then every case
  * for every mode, grouped by mode (`describe.each(MODES)("$name")`).
@@ -138,10 +151,19 @@ export function runParity(cases: Case[], modes: Mode[] = MODES) {
     for (const c of cases) {
       if (c.only && !c.only(mode)) continue;
       it(c.name, async () => {
-        const expected = await nativeObservation(c);
-        const actual = normalize(await observe(c.run, ctx), ctx);
+        let expected = await nativeObservation(c);
+        let actual = normalize(await observe(c.run, ctx), ctx);
         const override = c.expectFor?.(mode, expected);
-        expect(actual).toEqual(override === undefined ? expected : override);
+        if (override !== undefined) expected = override;
+        if (squidForwards(mode)) {
+          // squid forwarding an absolute-form request regenerates the status
+          // line with its own reason phrases ("CREATED" -> "Created", 418 ->
+          // "Unassigned"); native fetch through the same proxy would see the
+          // same, so statusText says nothing about tunfetch in this mode.
+          expected = maskStatusText(expected);
+          actual = maskStatusText(actual);
+        }
+        expect(actual).toEqual(expected);
       });
     }
   });

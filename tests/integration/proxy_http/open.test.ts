@@ -20,8 +20,9 @@ describe("HTTP proxy - open (no auth)", () => {
     const res = await tunfetch(`${HTTPBIN_URL}/headers`, {
       proxy: PROXY_URL,
     });
-    const data = await res.json();
-    expect(data.headers.Via).toMatch(/squid/);
+    // squid 5 marks the response it forwarded (not the forwarded request)
+    expect(res.headers.get("via")).toMatch(/squid/);
+    await res.arrayBuffer();
   });
 
   it("POST with body through proxy", async () => {

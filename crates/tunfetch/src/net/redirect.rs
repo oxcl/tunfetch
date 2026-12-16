@@ -9,14 +9,6 @@ use super::request::{FetchRequest, RedirectMode};
 /// Maximum number of redirects that are followed; the next one is an error.
 pub const MAX_REDIRECTS: u32 = 20;
 
-/// Request-body headers removed when a redirect turns the request into a GET.
-const REQUEST_BODY_HEADERS: &[&str] = &[
-    "content-encoding",
-    "content-language",
-    "content-location",
-    "content-type",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RedirectError {
     #[error("Too many redirects.")]
@@ -85,11 +77,10 @@ pub fn next_action(
     let to_get = ((code == 301 || code == 302) && req.method == http::Method::POST)
         || (code == 303 && req.method != http::Method::GET && req.method != http::Method::HEAD);
     if to_get {
+        // Like workerd: drop the body, keep the request headers (the spec
+        // would also remove Content-Type & co.; Workers fetch() does not).
         next.method = http::Method::GET;
         next.body = None;
-        for name in REQUEST_BODY_HEADERS {
-            next.remove_header(name);
-        }
     }
 
     if !req.url.same_origin(&next_url) {
@@ -238,13 +229,15 @@ mod tests {
     }
 
     #[test]
-    fn post_301_302_becomes_get_without_body_and_body_headers() {
+    fn post_301_302_becomes_get_without_body_but_keeps_headers() {
+        // workerd drops the body but keeps request headers such as
+        // Content-Type (the spec's header removal step is not applied).
         for code in [301, 302] {
             let r = req("POST", "http://a.com/", Some(b"hello"), "follow");
             let next = follow(&r, code, "/ok");
             assert_eq!(next.method, http::Method::GET);
             assert!(next.body.is_none());
-            assert_eq!(names(&next), ["authorization", "cookie", "x-keep"]);
+            assert_eq!(next.headers, r.headers);
         }
     }
 
@@ -264,7 +257,7 @@ mod tests {
         let next = follow(&req("PUT", "http://a.com/", Some(b"x"), "follow"), 303, "/ok");
         assert_eq!(next.method, http::Method::GET);
         assert!(next.body.is_none());
-        assert!(next.header("content-type").is_none());
+        assert!(next.header("content-type").is_some());
 
         let next = follow(&req("HEAD", "http://a.com/", None, "follow"), 303, "/ok");
         assert_eq!(next.method, http::Method::HEAD);
