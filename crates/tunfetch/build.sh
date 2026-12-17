@@ -50,7 +50,7 @@ cat > "$PKG_DIR/package.json" << PKGJSON
   "version": "$VERSION",
   "description": "Drop-in fetch() replacement for Cloudflare Workers with HTTP, HTTPS and SOCKS5 proxy support and userland TLS, built with Rust and WebAssembly",
   "keywords": ["cloudflare", "workers", "fetch", "proxy", "socks5", "http-proxy", "https-proxy", "tls", "wasm"],
-  "license": "LGPL-3.0-only",
+  "license": "MIT",
   "author": "oxcl <oxcl@proton.me>",
   "repository": {
     "type": "git",

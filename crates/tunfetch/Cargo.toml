@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["oxcl <oxcl@proton.me>"]
 repository = "https://github.com/oxcl/tunfetch"
 description = "Drop-in fetch() replacement for Cloudflare Workers with HTTP, HTTPS and SOCKS5 proxy support and userland TLS, built with Rust and WebAssembly"
-license = "LGPL-3.0-only"
+license = "MIT"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

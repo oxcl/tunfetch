@@ -125,4 +125,4 @@ the TLS cost benchmarks in `tests/integration/bench` instead.
 
 ## 📄 License
 
-[LGPL-3.0](./LICENSE)
+[MIT](./LICENSE)

@@ -3,6 +3,12 @@
 All notable changes to `tunfetch-wasm` are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+
+- Licensed under MIT (previously LGPL-3.0).
+
 ## 0.3.0 - 2026-12-17
 
 ### Added
