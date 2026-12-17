@@ -6,9 +6,15 @@
 // Timings are wall-clock in local workerd (clocks only advance across I/O),
 // including localhost network and server time, so compare runs relative to
 // each other and to the plain-HTTP baselines, not as absolute CPU numbers.
-// Every request opens a fresh connection (tunfetch has no connection pool),
-// so "handshake" rows are dominated by the TLS handshake(s).
+// Connections are only reused within one incoming request, so each timed
+// request runs as its own incoming request (through the test worker's
+// /sequence endpoint) and opens a fresh connection: "handshake" rows are
+// dominated by the TLS handshake(s). The incoming-request overhead is in
+// every row, including the plain-HTTP baselines. (See keepalive.bench.test.ts
+// for reused connections.)
+/// <reference types="@cloudflare/vitest-pool-workers/types" />
 import { describe, it, expect, inject } from "vitest";
+import { SELF } from "cloudflare:test";
 import { CREDENTIALS, PORTS, withCredentials } from "../config";
 import { tunfetch, type TunfetchInit } from "../support/tunfetch";
 
@@ -49,14 +55,24 @@ function report(name: string, samples: number[]) {
   console.log(line);
 }
 
+/** One tunfetch() call in a fresh incoming request (so a fresh connection). */
+async function inFreshRequest(url: string, init: TunfetchInit) {
+  const res = await SELF.fetch("http://worker/sequence", {
+    method: "POST",
+    body: JSON.stringify({ url, n: 1, options: init }),
+  });
+  expect(res.status).toBe(200);
+  const { statuses } = (await res.json()) as { statuses: number[] };
+  return statuses[0];
+}
+
 async function timeRequests(name: string, url: string, init: TunfetchInit, n = N) {
   const samples: number[] = [];
   for (let i = 0; i < n; i++) {
     const t0 = now();
-    const res = await tunfetch(url, init);
-    await res.arrayBuffer();
+    const status = await inFreshRequest(url, init);
     samples.push(now() - t0);
-    expect(res.status).toBeGreaterThan(0);
+    expect(status).toBeGreaterThan(0);
   }
   report(name, samples);
 }
