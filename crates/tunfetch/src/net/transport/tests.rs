@@ -617,3 +617,93 @@ async fn socks5_ipv6_target_uses_ipv6_address_type() {
     assert_eq!(req[3], 0x04);
     assert_eq!(&req[4..20], &"::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
 }
+
+/// 8 MiB written through TLS inside TLS (https proxy, https target).
+#[tokio::test]
+async fn large_upload_through_tls_in_tls() {
+    let proxy_ca = TestCa::new("proxy ca");
+    let target_ca = TestCa::new("target ca");
+    let proxy_cfg = proxy_ca.server_config(&["proxy.test"]);
+    let target_cfg = target_ca.server_config(&["secure.test"]);
+    const SIZE: usize = 8 << 20;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut outer = tls_accept(server, proxy_cfg).await;
+        accept_connect(&mut outer, "200 Connection established").await;
+        let mut inner = tls_accept(outer, target_cfg).await;
+        let mut buf = vec![0u8; 65536];
+        let mut total = 0;
+        while total < SIZE {
+            let n = inner.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            total += n;
+        }
+        inner.write_all(b"done").await.unwrap();
+        inner.flush().await.unwrap();
+        total
+    });
+    let io: BoxIo = Box::new(client);
+    let outer = connect_tls(io, "proxy.test", 8443, &trusting(&proxy_ca)).await.unwrap();
+    let proxy = Proxy::from_url("https://proxy.test:8443").unwrap();
+    let tunnel = connect_through_proxy(Box::new(outer), &proxy, "secure.test".into(), 443).await.unwrap();
+    let mut inner = connect_tls(tunnel, "secure.test", 443, &trusting(&target_ca)).await.unwrap();
+    let chunk = vec![7u8; 64 * 1024];
+    for _ in 0..SIZE / chunk.len() {
+        inner.write_all(&chunk).await.unwrap();
+    }
+    inner.flush().await.unwrap();
+    let mut done = [0u8; 4];
+    inner.read_exact(&mut done).await.unwrap();
+    assert_eq!(&done, b"done");
+    assert_eq!(server_task.await.unwrap(), SIZE);
+}
+
+/// Regression: over a socket whose writes complete asynchronously (like
+/// `worker::Socket`), a TLS-in-TLS upload must not degrade into tiny records.
+#[tokio::test]
+async fn tls_in_tls_upload_over_async_socket_is_fast() {
+    use crate::net::test_utils::FakeJsSocket;
+    use crate::net::write_buffer::WriteBuffer;
+
+    let proxy_ca = TestCa::new("proxy ca");
+    let target_ca = TestCa::new("target ca");
+    let proxy_cfg = proxy_ca.server_config(&["proxy.test"]);
+    let target_cfg = target_ca.server_config(&["secure.test"]);
+    const SIZE: usize = 4 << 20;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut outer = tls_accept(server, proxy_cfg).await;
+        accept_connect(&mut outer, "200 Connection established").await;
+        let mut inner = tls_accept(outer, target_cfg).await;
+        let mut buf = vec![0u8; 65536];
+        let mut total = 0;
+        while total < SIZE {
+            let n = inner.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            total += n;
+        }
+        inner.write_all(b"done").await.unwrap();
+        inner.flush().await.unwrap();
+        total
+    });
+    let socket = FakeJsSocket::new(client);
+    let started = socket.started.clone();
+    let io: BoxIo = Box::new(WriteBuffer::new(socket));
+    let outer = connect_tls(io, "proxy.test", 8443, &trusting(&proxy_ca)).await.unwrap();
+    let proxy = Proxy::from_url("https://proxy.test:8443").unwrap();
+    let tunnel = connect_through_proxy(Box::new(outer), &proxy, "secure.test".into(), 443).await.unwrap();
+    let mut inner = connect_tls(tunnel, "secure.test", 443, &trusting(&target_ca)).await.unwrap();
+    let chunk = vec![7u8; 1024];
+    let upload = async {
+        for _ in 0..SIZE / chunk.len() {
+            inner.write_all(&chunk).await.unwrap();
+        }
+        inner.flush().await.unwrap();
+        let mut done = [0u8; 4];
+        inner.read_exact(&mut done).await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), upload).await.expect("upload stalled");
+    assert_eq!(server_task.await.unwrap(), SIZE);
+    // ~4.2 MB of TLS records in at most 64 KiB socket writes.
+    assert!(started.get() < 1000, "{} socket writes", started.get());
+}

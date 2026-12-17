@@ -18,6 +18,7 @@ pub mod rt;
 pub mod host;
 pub mod tls;
 pub mod transport;
+pub mod write_buffer;
 
 #[cfg(test)]
 pub mod test_utils;

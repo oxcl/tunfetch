@@ -55,6 +55,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> HttpTunnel<'a,
         request.push_str("\r\n");
 
         self.stream.write_all(request.as_bytes()).await?;
+        self.stream.flush().await?;
 
         // Status line, e.g. "HTTP/1.1 200 Connection established".
         let status_line = read_line(&mut self.stream).await?;

@@ -312,3 +312,25 @@ async fn http_connect_does_not_consume_tunnel_bytes() {
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"TUNNEL");
 }
+
+// -----------------------------------------------------------------------
+// The CONNECT request is flushed (buffered sockets deliver only on flush)
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_connect_flushes_over_buffered_stream() {
+    let proxy = Proxy::from_url("http://proxy.example.com:8080").unwrap();
+    let (client, mut server) = tokio::io::duplex(2048);
+    let mut mock = MockServer::new(vec![http_response(200)]);
+    let server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        mock
+    });
+    let client = tokio::io::BufStream::new(client);
+    let mut tunnel = HttpTunnel::new(client, &proxy, "target.example.com".to_string(), 443);
+    tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.connect())
+        .await
+        .expect("CONNECT request never delivered")
+        .unwrap();
+    server_task.await.unwrap();
+}

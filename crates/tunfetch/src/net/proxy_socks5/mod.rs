@@ -88,6 +88,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
             greeting.extend_from_slice(&[0x01, METHOD_NO_AUTH]);
         }
         self.stream.write_all(&greeting).await?;
+        self.stream.flush().await?;
 
         // Read response: [0x05, method]
         let mut resp = [0u8; 2];
@@ -112,6 +113,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
         auth.push(password.len() as u8);
         auth.extend_from_slice(password.as_bytes());
         self.stream.write_all(&auth).await?;
+        self.stream.flush().await?;
 
         // Read response: [0x01, status]
         let mut resp = [0u8; 2];
@@ -153,6 +155,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Socks5Tunnel<'
         req.extend_from_slice(&self.target_port.to_be_bytes());
 
         self.stream.write_all(&req).await?;
+        self.stream.flush().await?;
 
         // Read response header: [0x05, rep, rsv, atyp]
         let mut header = [0u8; 4];

@@ -406,3 +406,29 @@ async fn socks5_domain_and_ipv6_reply_addresses_are_consumed() {
         result.unwrap();
     }
 }
+
+// -----------------------------------------------------------------------
+// Handshake messages are flushed (buffered sockets deliver only on flush)
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn socks5_handshake_flushes_over_buffered_stream() {
+    let proxy = Proxy::from_url("socks5://user:pass@proxy.example.com:1080").unwrap();
+    let (client, mut server) = tokio::io::duplex(1024);
+    let mut mock = MockServer::new(vec![
+        vec![0x05, 0x02],
+        vec![0x01, 0x00],
+        vec![0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ]);
+    let server_task = tokio::spawn(async move {
+        mock.run(&mut server).await;
+        mock
+    });
+    let client = tokio::io::BufStream::new(client);
+    let mut tunnel = Socks5Tunnel::new(client, &proxy, "target.example.com".to_string(), 443);
+    tokio::time::timeout(std::time::Duration::from_secs(5), tunnel.connect())
+        .await
+        .expect("handshake message never delivered")
+        .unwrap();
+    server_task.await.unwrap();
+}

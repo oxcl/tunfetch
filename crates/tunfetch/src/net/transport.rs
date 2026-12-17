@@ -24,6 +24,7 @@ use super::connect::{connect_through_proxy, ConnectError};
 use super::host::{authority, strip_brackets};
 use super::proxy::{Proxy, ProxyScheme};
 use super::tls::{connect_tls, TlsSettings};
+use super::write_buffer::WriteBuffer;
 
 /// Scheme of the request target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +215,9 @@ impl Dialer for SocketDialer {
         let socket = CloseOnDrop(Some(socket));
         // Surface connection failures here instead of on the first read/write.
         socket.0.as_ref().expect("socket present").opened().await.map_err(to_io)?;
-        Ok(Box::new(socket))
+        // Socket writes complete asynchronously; buffer so the layers above
+        // see accepted writes instead of a "would block" per TLS record.
+        Ok(Box::new(WriteBuffer::new(socket)))
     }
 }
 

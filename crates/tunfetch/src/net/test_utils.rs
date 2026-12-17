@@ -435,3 +435,86 @@ pub async fn read_http_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> 
     }
     String::from_utf8(buf).unwrap()
 }
+
+// ---------------------------------------------------------------------------
+// Emulation of `worker::Socket` write semantics
+// ---------------------------------------------------------------------------
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+/// Mirrors `worker::Socket`: a write is handed to the "runtime" (a background
+/// task writing in order) and `poll_write` stays `Pending` until it
+/// completes; `poll_flush` completes an in-flight write; the completion
+/// reports the length of the buffer the write was started with, whatever
+/// buffer the completing call passes.
+pub struct FakeJsSocket {
+    read: tokio::io::ReadHalf<DuplexStream>,
+    writes: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, futures_channel::oneshot::Sender<()>)>,
+    in_flight: Option<(futures_channel::oneshot::Receiver<()>, usize)>,
+    /// Number of writes handed to the runtime.
+    pub started: Rc<std::cell::Cell<usize>>,
+}
+
+impl FakeJsSocket {
+    /// Must be created inside a tokio runtime (spawns the writer task).
+    pub fn new(stream: DuplexStream) -> Self {
+        let (read, mut write) = tokio::io::split(stream);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, futures_channel::oneshot::Sender<()>)>();
+        tokio::spawn(async move {
+            while let Some((data, done)) = rx.recv().await {
+                if write.write_all(&data).await.is_err() {
+                    return;
+                }
+                let _ = done.send(());
+            }
+        });
+        FakeJsSocket { read, writes: tx, in_flight: None, started: Rc::default() }
+    }
+
+    fn poll_in_flight(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
+        let (mut rx, len) = self.in_flight.take().expect("write in flight");
+        match Pin::new(&mut rx).poll(cx) {
+            Poll::Pending => {
+                self.in_flight = Some((rx, len));
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+use std::future::Future as _;
+
+impl AsyncRead for FakeJsSocket {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.read).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FakeJsSocket {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.in_flight.is_none() {
+            let (done, rx) = futures_channel::oneshot::channel();
+            let _ = self.writes.send((buf.to_vec(), done));
+            self.in_flight = Some((rx, buf.len()));
+            self.started.set(self.started.get() + 1);
+        }
+        self.poll_in_flight(cx)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.in_flight.is_some() {
+            std::task::ready!(self.poll_in_flight(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
