@@ -46,7 +46,7 @@ VERSION=$(grep -m1 '^version' "$SCRIPT_DIR/Cargo.toml" | sed -E 's/.*"(.*)".*/\1
 echo "Updating package.json (version $VERSION)..."
 cat > "$PKG_DIR/package.json" << PKGJSON
 {
-  "name": "tunfetch-wasm",
+  "name": "tunfetch",
   "version": "$VERSION",
   "description": "Drop-in fetch() replacement for Cloudflare Workers with HTTP, HTTPS and SOCKS5 proxy support and userland TLS, built with Rust and WebAssembly",
   "keywords": ["cloudflare", "workers", "fetch", "proxy", "socks5", "http-proxy", "https-proxy", "tls", "wasm"],
