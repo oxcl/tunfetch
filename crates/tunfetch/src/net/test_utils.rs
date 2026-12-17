@@ -46,8 +46,11 @@ use super::connection::{Connection, Connector, RequestForm, Target};
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     pub target: Target,
+    /// Index of the connection (0 for the first `connect`) it arrived on.
+    pub conn: usize,
     /// Raw request head (request line + headers), CRLF separated.
     pub head: String,
+    /// The body (de-chunked); empty when the server does not read bodies.
     pub body: Vec<u8>,
 }
 
@@ -70,16 +73,26 @@ impl RecordedRequest {
             .map(|(_, v)| v.trim().to_string())
             .collect()
     }
+
+    pub fn is_chunked(&self) -> bool {
+        self.header("transfer-encoding").iter().any(|v| v.eq_ignore_ascii_case("chunked"))
+    }
 }
 
-/// What the mock server sends back for a request.
+/// What the mock server does after receiving a request.
 pub enum MockReply {
     /// Write these bytes, then close the write side.
     Bytes(Vec<u8>),
+    /// Write these bytes and keep the connection open for the next request.
+    KeepAlive(Vec<u8>),
     /// Write `first`, then wait for `rest` to resolve, write it and close.
     Delayed(Vec<u8>, futures_channel::oneshot::Receiver<Vec<u8>>),
-    /// Never answer.
+    /// Never answer; read (and discard) until the client closes.
     Silent,
+    /// Never answer and stop reading (the client's writes back up).
+    Stall,
+    /// Close the connection without answering.
+    Close,
 }
 
 pub fn reply(raw: &str) -> MockReply {
@@ -92,13 +105,18 @@ pub fn reply_with_body(head: &str, body: &[u8]) -> MockReply {
     MockReply::Bytes(raw)
 }
 
+/// A response written on a connection that stays open.
+pub fn keep_alive(raw: &str) -> MockReply {
+    MockReply::KeepAlive(raw.as_bytes().to_vec())
+}
+
 type Handler = dyn Fn(&RecordedRequest) -> MockReply;
 
 #[derive(Default)]
 pub struct MockState {
     pub requests: Vec<RecordedRequest>,
     pub connects: Vec<Target>,
-    /// Number of connections the client has closed (server saw EOF).
+    /// Number of connections that have ended (normally: the client closed).
     pub closed: usize,
 }
 
@@ -110,6 +128,8 @@ pub struct MockConnector {
     pub form: RequestForm,
     pub proxy_authorization: Option<String>,
     pub fail_with: Option<String>,
+    /// When false the server reads request heads only (bodies stay unread).
+    pub read_bodies: bool,
 }
 
 impl MockConnector {
@@ -120,6 +140,7 @@ impl MockConnector {
             form: RequestForm::Origin,
             proxy_authorization: None,
             fail_with: None,
+            read_bodies: true,
         }
     }
 
@@ -131,7 +152,11 @@ impl MockConnector {
         self.state.borrow().closed
     }
 
-    /// Wait until the client has closed `n` connections.
+    pub fn connects(&self) -> usize {
+        self.state.borrow().connects.len()
+    }
+
+    /// Wait until `n` connections have ended.
     pub async fn wait_closed(&self, n: usize) {
         for _ in 0..10_000 {
             if self.closed() >= n {
@@ -141,6 +166,17 @@ impl MockConnector {
         }
         panic!("expected {n} closed connections, saw {}", self.closed());
     }
+
+    /// Wait until the server has received `n` requests.
+    pub async fn wait_requests(&self, n: usize) {
+        for _ in 0..10_000 {
+            if self.requests().len() >= n {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("expected {n} requests, saw {}", self.requests().len());
+    }
 }
 
 impl Connector for MockConnector {
@@ -148,12 +184,22 @@ impl Connector for MockConnector {
         if let Some(err) = &self.fail_with {
             return Err(err.clone());
         }
-        self.state.borrow_mut().connects.push(target.clone());
+        let conn = {
+            let mut state = self.state.borrow_mut();
+            state.connects.push(target.clone());
+            state.connects.len() - 1
+        };
         let (client, server) = tokio::io::duplex(64 * 1024);
-        let state = self.state.clone();
-        let handler = self.handler.clone();
-        let target = target.clone();
-        tokio::task::spawn_local(serve_one(server, target, state, handler));
+        let server = MockConn {
+            stream: server,
+            buf: Vec::new(),
+            target: target.clone(),
+            conn,
+            state: self.state.clone(),
+            handler: self.handler.clone(),
+            read_bodies: self.read_bodies,
+        };
+        tokio::task::spawn_local(server.serve());
         Ok(Connection {
             io: Box::new(client),
             request_form: self.form,
@@ -162,84 +208,150 @@ impl Connector for MockConnector {
     }
 }
 
-async fn serve_one(
-    mut stream: tokio::io::DuplexStream,
+/// The server side of one mock connection.
+struct MockConn {
+    stream: tokio::io::DuplexStream,
+    buf: Vec<u8>,
     target: Target,
+    conn: usize,
     state: Rc<RefCell<MockState>>,
     handler: Rc<Handler>,
-) {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let head_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        match stream.read(&mut tmp).await {
-            Ok(0) | Err(_) => {
-                state.borrow_mut().closed += 1;
-                return;
-            }
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end - 4]).to_string();
-    let content_length = head
-        .split("\r\n")
-        .filter_map(|l| l.split_once(':'))
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .map(|(_, v)| v.trim().parse::<usize>().unwrap())
-        .unwrap_or(0);
-    let mut body = buf[head_end..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut tmp).await.unwrap();
-        assert!(n > 0, "client closed before sending the full body");
-        body.extend_from_slice(&tmp[..n]);
-    }
-    let request = RecordedRequest { target, head, body };
-    let reply = handler(&request);
-    state.borrow_mut().requests.push(request);
+    read_bodies: bool,
+}
 
-    let write_ok;
-    match reply {
-        MockReply::Bytes(raw) => {
-            write_ok = stream.write_all(&raw).await.is_ok();
+impl MockConn {
+    async fn serve(mut self) {
+        self.serve_requests().await;
+        self.state.borrow_mut().closed += 1;
+    }
+
+    /// Read more bytes into `buf`; false on EOF/error.
+    async fn fill(&mut self) -> bool {
+        let mut tmp = [0u8; 4096];
+        match self.stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => false,
+            Ok(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                true
+            }
         }
-        MockReply::Delayed(first, rest) => {
-            let mut ok = stream.write_all(&first).await.is_ok();
-            if ok {
-                let mut read_buf = [0u8; 64];
-                tokio::select! {
-                    rest = rest => {
-                        if let Ok(rest) = rest {
-                            ok = stream.write_all(&rest).await.is_ok();
-                        }
+    }
+
+    /// Take `n` bytes from the buffer, reading more as needed.
+    async fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        while self.buf.len() < n {
+            if !self.fill().await {
+                return None;
+            }
+        }
+        Some(self.buf.drain(..n).collect())
+    }
+
+    /// Take one CRLF-terminated line (without the CRLF).
+    async fn line(&mut self) -> Option<String> {
+        loop {
+            if let Some(pos) = self.buf.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&self.buf[..pos]).to_string();
+                self.buf.drain(..pos + 2);
+                return Some(line);
+            }
+            if !self.fill().await {
+                return None;
+            }
+        }
+    }
+
+    async fn chunked_body(&mut self) -> Option<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let size = usize::from_str_radix(self.line().await?.split(';').next()?.trim(), 16).ok()?;
+            if size == 0 {
+                // trailers until an empty line
+                while !self.line().await?.is_empty() {}
+                return Some(body);
+            }
+            body.extend(self.take(size).await?);
+            if !self.line().await?.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    /// Serve requests until the connection ends (or a reply ends it).
+    async fn serve_requests(&mut self) {
+        loop {
+            let head_end = loop {
+                if let Some(pos) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if !self.fill().await {
+                    return;
+                }
+            };
+            let head = String::from_utf8_lossy(&self.buf[..head_end - 4]).to_string();
+            self.buf.drain(..head_end);
+            let mut request = RecordedRequest { target: self.target.clone(), conn: self.conn, head, body: Vec::new() };
+            if self.read_bodies {
+                let body = if request.is_chunked() {
+                    self.chunked_body().await
+                } else {
+                    let length = request.header("content-length").first().map(|v| v.parse::<usize>().unwrap()).unwrap_or(0);
+                    self.take(length).await
+                };
+                match body {
+                    Some(body) => request.body = body,
+                    None => return, // the client went away mid-body
+                }
+            }
+            let reply = (self.handler)(&request);
+            self.state.borrow_mut().requests.push(request);
+
+            match reply {
+                MockReply::KeepAlive(raw) => {
+                    if self.stream.write_all(&raw).await.is_err() {
+                        return;
                     }
-                    // client went away while we were waiting
-                    _ = stream.read(&mut read_buf) => { ok = false }
                 }
-            }
-            write_ok = ok;
-        }
-        MockReply::Silent => {
-            // Hold the connection open until the client closes it.
-            while let Ok(n) = stream.read(&mut tmp).await {
-                if n == 0 {
-                    break;
+                MockReply::Bytes(raw) => {
+                    if self.stream.write_all(&raw).await.is_ok() {
+                        self.finish().await;
+                    }
+                    return;
                 }
+                MockReply::Delayed(first, rest) => {
+                    if self.stream.write_all(&first).await.is_err() {
+                        return;
+                    }
+                    let mut read_buf = [0u8; 64];
+                    tokio::select! {
+                        rest = rest => {
+                            if let Ok(rest) = rest {
+                                if self.stream.write_all(&rest).await.is_ok() {
+                                    self.finish().await;
+                                }
+                            }
+                        }
+                        // client went away while we were waiting
+                        _ = self.stream.read(&mut read_buf) => {}
+                    }
+                    return;
+                }
+                MockReply::Silent => {
+                    // Hold the connection open until the client closes it.
+                    while self.fill().await {}
+                    return;
+                }
+                MockReply::Stall => std::future::pending::<()>().await,
+                MockReply::Close => return,
             }
-            write_ok = false;
         }
     }
-    if write_ok {
-        let _ = stream.shutdown().await;
-        // Wait for the client to close its side.
-        while let Ok(n) = stream.read(&mut tmp).await {
-            if n == 0 {
-                break;
-            }
-        }
+
+    /// Close the write side and wait for the client to close its side.
+    async fn finish(&mut self) {
+        let _ = self.stream.shutdown().await;
+        while self.fill().await {}
     }
-    state.borrow_mut().closed += 1;
 }
 
 // ---------------------------------------------------------------------------

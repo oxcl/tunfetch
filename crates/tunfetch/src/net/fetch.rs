@@ -5,8 +5,6 @@
 //! converts [`FetchResponse`] into a JS `Response`; unit tests use in-memory
 //! connections.
 
-use bytes::Bytes;
-use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 
@@ -15,6 +13,7 @@ use super::connection::{Connector, Target};
 use super::decode::ContentDecoder;
 use super::redirect::{next_action, RedirectAction, RedirectError};
 use super::request::{build_http_request, latin1_string, FetchRequest, RequestError};
+use super::request_body::{BodyStreamError, OutgoingBody};
 use super::rt::spawn_local;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -32,6 +31,11 @@ pub enum FetchError {
     /// The HTTP exchange failed (connection lost, malformed response, ...).
     #[error("Network connection lost: {0}")]
     Http(String),
+
+    /// Sending the request body failed (the source stream errored, or it did
+    /// not match its Content-Length).
+    #[error("Failed to send the request body: {0}")]
+    RequestBody(BodyStreamError),
 
     #[error("The operation was aborted")]
     Aborted,
@@ -105,14 +109,17 @@ async fn send_once<C: Connector>(
     abort: Option<&Abort>,
 ) -> Result<Hop, FetchError> {
     let target = Target::from_url(&req.url);
+    // A stream body can be sent once; redirects that would resend it are
+    // rejected before we get here.
+    let body = req.body.outgoing().ok_or(FetchError::Redirect(RedirectError::OneTimeBody))?;
     let connection = connector.connect(&target).await.map_err(FetchError::Connect)?;
 
-    let http_request = build_http_request(req, connection.request_form, connection.proxy_authorization.as_deref())
+    let http_request = build_http_request(req, connection.request_form, connection.proxy_authorization.as_deref(), body)
         .map_err(|e| FetchError::Http(e.to_string()))?;
 
     let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
-        .handshake::<_, Full<Bytes>>(TokioIo::new(connection.io))
+        .handshake::<_, OutgoingBody>(TokioIo::new(connection.io))
         .await
         .map_err(|e| FetchError::Http(e.to_string()))?;
 
@@ -134,19 +141,25 @@ async fn send_once<C: Connector>(
         let _ = futures_util::future::select(conn, stop).await;
     });
 
-    let response = sender
-        .send_request(http_request)
-        .await
-        .map_err(|e| FetchError::Http(describe_hyper_error(&e)))?;
+    let response = sender.send_request(http_request).await.map_err(|e| exchange_error(&e))?;
 
     Ok(Hop { response, guard })
 }
 
-fn describe_hyper_error(e: &hyper::Error) -> String {
+/// Map a failed exchange to a `FetchError`: request body failures keep their
+/// cause, anything else is a lost connection.
+fn exchange_error(e: &hyper::Error) -> FetchError {
     use std::error::Error;
+    let mut source = e.source();
+    while let Some(err) = source {
+        if let Some(body_error) = err.downcast_ref::<BodyStreamError>() {
+            return FetchError::RequestBody(body_error.clone());
+        }
+        source = err.source();
+    }
     match e.source() {
-        Some(source) => format!("{e}: {source}"),
-        None => e.to_string(),
+        Some(source) => FetchError::Http(format!("{e}: {source}")),
+        None => FetchError::Http(e.to_string()),
     }
 }
 
@@ -668,6 +681,194 @@ mod tests {
             let c = MockConnector::new(|_| reply("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort"));
             let res = fetch(&c, FetchRequest::get("http://a.com/").unwrap(), None).await.unwrap();
             assert!(matches!(text(res).await, Err(BodyError::Transport(_))));
+        });
+    }
+
+    // --- streamed request bodies ----------------------------------------
+
+    use crate::net::request_body::tests::chunks;
+    use crate::net::request_body::{BodyStreamError, RequestBody};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn stream_request(method: &str, url: &str, body: RequestBody) -> FetchRequest {
+        FetchRequest::from_parts(url, method, vec![], body, "follow").unwrap()
+    }
+
+    /// Endless 1 KiB chunks, counting how many were pulled.
+    fn endless_source(pulls: Rc<Cell<usize>>) -> impl futures_util::Stream<Item = Result<bytes::Bytes, String>> {
+        futures_util::stream::repeat_with(move || {
+            pulls.set(pulls.get() + 1);
+            Ok(bytes::Bytes::from(vec![b'x'; 1024]))
+        })
+    }
+
+    /// Sets the flag when dropped (to observe that a source was released).
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn stream_body_is_sent_chunked() {
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let body = RequestBody::stream(chunks(vec![Ok(b"stream-"), Ok(b""), Ok(b"body")]), None);
+            let res = fetch(&c, stream_request("POST", "http://a.com/up", body), None).await.unwrap();
+            assert_eq!(text(res).await.unwrap(), "ok");
+            let r = &c.requests()[0];
+            assert!(r.is_chunked(), "{}", r.head);
+            assert!(r.header("content-length").is_empty());
+            assert_eq!(r.header_lines().last().unwrap(), &"Transfer-Encoding: chunked");
+            assert_eq!(r.body, b"stream-body");
+        });
+    }
+
+    #[test]
+    fn empty_stream_body_is_sent_chunked() {
+        // like workerd: an empty ReadableStream is still a chunked body
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let body = RequestBody::stream(chunks(vec![]), None);
+            fetch(&c, stream_request("PUT", "http://a.com/up", body), None).await.unwrap();
+            let r = &c.requests()[0];
+            assert!(r.is_chunked());
+            assert!(r.body.is_empty());
+        });
+    }
+
+    #[test]
+    fn stream_body_with_known_length_uses_content_length() {
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let body = RequestBody::stream(chunks(vec![Ok(b"abc"), Ok(b"de")]), Some(5));
+            fetch(&c, stream_request("POST", "http://a.com/up", body), None).await.unwrap();
+            let r = &c.requests()[0];
+            assert!(!r.is_chunked());
+            assert_eq!(r.header("content-length"), ["5"]);
+            assert_eq!(r.body, b"abcde");
+        });
+    }
+
+    #[test]
+    fn large_stream_body_arrives_intact() {
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let pulls = Rc::new(Cell::new(0));
+            let source = endless_source(pulls.clone()).take(2048); // 2 MiB
+            fetch(&c, stream_request("POST", "http://a.com/up", RequestBody::stream(source, None)), None).await.unwrap();
+            assert_eq!(c.requests()[0].body.len(), 2048 * 1024);
+            assert_eq!(pulls.get(), 2048);
+        });
+    }
+
+    #[test]
+    fn stream_body_is_pulled_only_as_fast_as_the_connection_accepts() {
+        run(async {
+            let mut c = MockConnector::new(|_| MockReply::Stall);
+            c.read_bodies = false; // the server never reads the body
+            let pulls = Rc::new(Cell::new(0));
+            let body = RequestBody::stream(endless_source(pulls.clone()), None);
+            let request = stream_request("POST", "http://a.com/up", body);
+            let fetching = fetch(&c, request, None);
+            let res = tokio::time::timeout(std::time::Duration::from_millis(200), fetching).await;
+            assert!(res.is_err(), "no response while the upload is stuck");
+            let pulled = pulls.get();
+            // 64 KiB transport buffer + hyper's bounded write queue; without
+            // backpressure the endless source would be pulled forever.
+            assert!(pulled > 0 && pulled < 200, "pulled {pulled} chunks");
+        });
+    }
+
+    #[test]
+    fn failing_source_rejects_and_closes_connection() {
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let body = RequestBody::stream(chunks(vec![Ok(b"first"), Err("boom")]), None);
+            let err = fetch(&c, stream_request("POST", "http://a.com/up", body), None).await.err().unwrap();
+            assert_eq!(err, FetchError::RequestBody(BodyStreamError::Source("boom".into())));
+            assert_eq!(err.to_string(), "Failed to send the request body: boom");
+            c.wait_closed(1).await;
+            assert!(c.requests().is_empty(), "the server never saw a complete request");
+        });
+    }
+
+    #[test]
+    fn stream_shorter_than_content_length_rejects() {
+        run(async {
+            let c = MockConnector::new(|_| reply(OK));
+            let body = RequestBody::stream(chunks(vec![Ok(b"abc")]), Some(10));
+            let err = fetch(&c, stream_request("POST", "http://a.com/up", body), None).await.err().unwrap();
+            assert_eq!(err, FetchError::RequestBody(BodyStreamError::TooShort));
+            c.wait_closed(1).await;
+        });
+    }
+
+    #[test]
+    fn abort_during_upload_releases_source_and_closes_connection() {
+        run(async {
+            let mut c = MockConnector::new(|_| MockReply::Silent);
+            c.read_bodies = false;
+            let released = Rc::new(Cell::new(false));
+            let flag = DropFlag(released.clone());
+            let source = chunks(vec![Ok(b"first")]).chain(futures_util::stream::pending()).map(move |c| {
+                let _keep = &flag;
+                c
+            });
+            let (trigger, abort) = Abort::new();
+            let request = stream_request("POST", "http://a.com/up", RequestBody::stream(source, None));
+            let (result, ()) = tokio::join!(fetch(&c, request, Some(abort)), async {
+                c.wait_requests(1).await;
+                trigger.fire();
+            });
+            assert_eq!(result.err().unwrap(), FetchError::Aborted);
+            c.wait_closed(1).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(released.get(), "the source stream was released");
+        });
+    }
+
+    #[test]
+    fn redirect_307_with_stream_body_rejects() {
+        run(async {
+            for code in [301, 302, 307, 308] {
+                let c = redirect_server(code, "/final");
+                let body = RequestBody::stream(chunks(vec![Ok(b"payload")]), None);
+                let err = fetch(&c, stream_request("POST", "http://a.com/start", body), None).await.err().unwrap();
+                assert_eq!(err, FetchError::Redirect(RedirectError::OneTimeBody), "{code}");
+                assert_eq!(c.requests().len(), 1);
+                assert_eq!(c.requests()[0].body, b"payload");
+            }
+        });
+    }
+
+    #[test]
+    fn redirect_303_with_stream_body_follows_as_get() {
+        run(async {
+            let c = redirect_server(303, "/final");
+            let body = RequestBody::stream(chunks(vec![Ok(b"payload")]), None);
+            let res = fetch(&c, stream_request("PUT", "http://a.com/start", body), None).await.unwrap();
+            assert_eq!(res.status, 200);
+            let r = &c.requests()[1];
+            assert_eq!(r.request_line(), "GET /final HTTP/1.1");
+            assert!(r.body.is_empty());
+            assert!(!r.is_chunked());
+        });
+    }
+
+    #[test]
+    fn manual_redirect_with_stream_body_returns_the_redirect() {
+        run(async {
+            let c = redirect_server(307, "/final");
+            let body = RequestBody::stream(chunks(vec![Ok(b"payload")]), None);
+            let mut req = stream_request("POST", "http://a.com/start", body);
+            req.redirect = crate::net::request::RedirectMode::Manual;
+            let res = fetch(&c, req, None).await.unwrap();
+            assert_eq!(res.status, 307);
         });
     }
 }

@@ -5,6 +5,7 @@ use http::StatusCode;
 
 use super::http_url::UrlError;
 use super::request::{FetchRequest, RedirectMode};
+use super::request_body::RequestBody;
 
 /// Maximum number of redirects that are followed; the next one is an error.
 pub const MAX_REDIRECTS: u32 = 20;
@@ -22,6 +23,10 @@ pub enum RedirectError {
 
     #[error("Unexpected redirect (redirect mode is \"error\").")]
     RedirectNotAllowed,
+
+    /// A stream body cannot be sent again (same message as workerd).
+    #[error("A request with a one-time-use body (it was initialized from a stream, not a buffer) encountered a redirect requiring the body to be retransmitted. To avoid this error in the future, construct this request from a buffer-like body initializer.")]
+    OneTimeBody,
 }
 
 /// What to do with a response.
@@ -71,16 +76,23 @@ pub fn next_action(
         return Err(RedirectError::TooManyRedirects);
     }
 
+    let code = status.as_u16();
+    // Fetch spec (HTTP-redirect fetch): a stream body cannot be replayed, so
+    // any redirect but 303 is a network error. workerd applies this to
+    // 301/302 too, even when they would turn a POST into a GET.
+    if code != 303 && req.body.is_stream() {
+        return Err(RedirectError::OneTimeBody);
+    }
+
     let mut next = req.clone();
 
-    let code = status.as_u16();
     let to_get = ((code == 301 || code == 302) && req.method == http::Method::POST)
         || (code == 303 && req.method != http::Method::GET && req.method != http::Method::HEAD);
     if to_get {
         // Like workerd: drop the body, keep the request headers (the spec
         // would also remove Content-Type & co.; Workers fetch() does not).
         next.method = http::Method::GET;
-        next.body = None;
+        next.body = RequestBody::None;
     }
 
     if !req.url.same_origin(&next_url) {
@@ -250,7 +262,7 @@ mod tests {
             let r = req(method, "http://a.com/", Some(b"x"), "follow");
             let next = follow(&r, 301, "/ok");
             assert_eq!(next.method.as_str(), method);
-            assert_eq!(next.body.as_deref(), Some(&b"x"[..]));
+            assert_eq!(next.body, RequestBody::from(Some(b"x".to_vec())));
             assert!(next.header("content-type").is_some());
         }
     }
@@ -275,7 +287,7 @@ mod tests {
             let r = req("POST", "http://a.com/", Some(b"hello"), "follow");
             let next = follow(&r, code, "/ok");
             assert_eq!(next.method, http::Method::POST);
-            assert_eq!(next.body.as_deref(), Some(&b"hello"[..]));
+            assert_eq!(next.body, RequestBody::from(Some(b"hello".to_vec())));
             assert_eq!(next.headers, r.headers);
         }
     }
@@ -306,5 +318,39 @@ mod tests {
     fn same_origin_keeps_authorization() {
         let r = req("GET", "http://a.com/", None, "follow");
         assert!(follow(&r, 302, "http://a.com:80/x").header("authorization").is_some());
+    }
+
+    fn stream_req(method: &str, redirect: &str) -> FetchRequest {
+        let body = RequestBody::stream(futures_util::stream::empty(), None);
+        FetchRequest::from_parts("http://a.com/", method, vec![], body, redirect).unwrap()
+    }
+
+    #[test]
+    fn stream_body_cannot_follow_redirects_other_than_303() {
+        // Matches workerd, which rejects 301/302 (even POST -> GET) as well.
+        for (method, code) in [("POST", 301), ("POST", 302), ("POST", 307), ("PUT", 308), ("PUT", 302)] {
+            let r = stream_req(method, "follow");
+            assert_eq!(
+                next_action(&r, StatusCode::from_u16(code).unwrap(), Some("/x"), 0).unwrap_err(),
+                RedirectError::OneTimeBody,
+                "{method} {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_body_follows_303_as_get_without_body() {
+        let next = follow(&stream_req("PUT", "follow"), 303, "/x");
+        assert_eq!(next.method, http::Method::GET);
+        assert!(next.body.is_none());
+    }
+
+    #[test]
+    fn stream_body_with_manual_redirect_returns_the_response() {
+        let r = stream_req("POST", "manual");
+        assert_eq!(next_action(&r, StatusCode::TEMPORARY_REDIRECT, Some("/x"), 0).unwrap(), RedirectAction::Return);
+        // without a Location nothing is followed either
+        let r = stream_req("POST", "follow");
+        assert_eq!(next_action(&r, StatusCode::TEMPORARY_REDIRECT, None, 0).unwrap(), RedirectAction::Return);
     }
 }

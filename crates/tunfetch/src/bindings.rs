@@ -3,7 +3,9 @@
 //!
 //! JS → Rust (`tunfetch_core(opts)`):
 //!   { url: string, method: string, headers: [name, value][],
-//!     body: Uint8Array | null, redirect: "follow" | "manual" | "error",
+//!     body: Uint8Array | ReadableStream | null,
+//!     bodyLength?: number (exact length of a ReadableStream body, if known),
+//!     redirect: "follow" | "manual" | "error",
 //!     proxy?: string, tls?: {...}, proxyTls?: {...}, signal?: AbortSignal }
 //! Rust → JS (resolved value):
 //!   { status, statusText, headers: [name, value][],
@@ -11,16 +13,22 @@
 //! Failures reject with a `TypeError`, aborts with `signal.reason`.
 
 
-use futures_util::StreamExt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use futures_util::{FutureExt, Stream, StreamExt};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 use crate::net::body::{Abort, BodyError};
 use crate::net::connection::{Connection, Connector, Target};
 use crate::net::fetch::{fetch, FetchError, FetchResponse};
 use crate::net::proxy::Proxy;
 use crate::net::request::FetchRequest;
+use crate::net::request_body::RequestBody;
 use crate::net::transport::{open_connection, TransportOptions};
 use crate::tls_opts::parse_tls_settings;
 
@@ -69,17 +77,16 @@ impl CoreOptions {
         let method = get_string(opts, "method")?.unwrap_or_else(|| "GET".into());
         let redirect = get_string(opts, "redirect")?.unwrap_or_else(|| "follow".into());
         let headers = get_headers(opts)?;
-        let body = get_body(opts)?;
+        let signal = match get(opts, "signal")? {
+            v if v.is_null() || v.is_undefined() => None,
+            v => Some(v.dyn_into::<web_sys::AbortSignal>().map_err(|_| "signal must be an AbortSignal")?),
+        };
+        let body = get_body(opts, signal.as_ref())?;
         let request = FetchRequest::from_parts(&url, &method, headers, body, &redirect).map_err(|e| e.to_string())?;
 
         let proxy = match get_string(opts, "proxy")? {
             Some(p) if !p.is_empty() => Some(Proxy::from_url(&p).map_err(|e| e.to_string())?),
             _ => None,
-        };
-
-        let signal = match get(opts, "signal")? {
-            v if v.is_null() || v.is_undefined() => None,
-            v => Some(v.dyn_into::<web_sys::AbortSignal>().map_err(|_| "signal must be an AbortSignal")?),
         };
 
         let tls = parse_tls_settings(&get(opts, "tls")?, "tls").map_err(js_error_message)?;
@@ -122,16 +129,114 @@ fn get_headers(obj: &JsValue) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
-fn get_body(obj: &JsValue) -> Result<Option<Vec<u8>>, String> {
+fn get_body(obj: &JsValue, signal: Option<&web_sys::AbortSignal>) -> Result<RequestBody, String> {
     // Regression note: `body` is checked, never blindly cast. Casting
     // `undefined` to Uint8Array made `.length` throw inside the wasm future,
     // which left the returned promise pending forever.
     let value = get(obj, "body")?;
     if value.is_null() || value.is_undefined() {
-        return Ok(None);
+        return Ok(RequestBody::None);
     }
-    let bytes = value.dyn_into::<Uint8Array>().map_err(|_| "body must be a Uint8Array or null")?;
-    Ok(Some(bytes.to_vec()))
+    if let Some(bytes) = value.dyn_ref::<Uint8Array>() {
+        return Ok(RequestBody::Bytes(Bytes::from(bytes.to_vec())));
+    }
+    let stream = value
+        .dyn_into::<web_sys::ReadableStream>()
+        .map_err(|_| "body must be a Uint8Array, a ReadableStream or null")?;
+    let length = match get(obj, "bodyLength")?.as_f64() {
+        Some(n) if n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 => Some(n as u64),
+        _ => None,
+    };
+    let reader = stream
+        .get_reader()
+        .dyn_into::<web_sys::ReadableStreamDefaultReader>()
+        .map_err(|_| "cannot read the request body stream")?;
+    Ok(RequestBody::stream(JsBodyStream { reader, read: None, signal: signal.cloned(), done: false }, length))
+}
+
+/// A JS `ReadableStream` request body as a Rust stream. Each poll issues at
+/// most one `read()`, so the source is pulled only as fast as the connection
+/// takes data. Dropped before its end (abort, failed request), it cancels the
+/// source, with the abort reason when the signal fired.
+struct JsBodyStream {
+    reader: web_sys::ReadableStreamDefaultReader,
+    read: Option<JsFuture>,
+    signal: Option<web_sys::AbortSignal>,
+    done: bool,
+}
+
+impl Stream for JsBodyStream {
+    type Item = Result<Bytes, String>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        if self.read.is_none() {
+            let read = JsFuture::from(self.reader.read());
+            self.read = Some(read);
+        }
+        let result = std::task::ready!(self.read.as_mut().expect("read in flight").poll_unpin(cx));
+        self.read = None;
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => {
+                self.done = true; // the source is errored: nothing to cancel
+                return Poll::Ready(Some(Err(stream_error_message(&e))));
+            }
+        };
+        if Reflect::get(&result, &JsValue::from_str("done")).ok().and_then(|d| d.as_bool()) == Some(true) {
+            self.done = true;
+            return Poll::Ready(None);
+        }
+        let value = Reflect::get(&result, &JsValue::from_str("value")).unwrap_or(JsValue::UNDEFINED);
+        Poll::Ready(Some(chunk_bytes(&value).ok_or_else(|| {
+            "The request body stream produced a chunk that is not a string, ArrayBuffer or ArrayBufferView".to_string()
+        })))
+    }
+}
+
+impl Drop for JsBodyStream {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let reason = match &self.signal {
+            Some(signal) if signal.aborted() => signal.reason(),
+            _ => JsValue::UNDEFINED,
+        };
+        let cancelled = self.reader.cancel_with_reason(&reason);
+        // The source may already be closed or errored: ignore the outcome.
+        let on_rejected = Closure::once(|_: JsValue| {});
+        let _ = cancelled.catch(&on_rejected);
+        on_rejected.forget();
+    }
+}
+
+/// Bytes of a stream chunk: workerd accepts typed arrays, `ArrayBuffer`s and
+/// strings (UTF-8 encoded) in request body streams.
+fn chunk_bytes(value: &JsValue) -> Option<Bytes> {
+    if let Some(bytes) = value.dyn_ref::<Uint8Array>() {
+        return Some(Bytes::from(bytes.to_vec()));
+    }
+    if let Some(buffer) = value.dyn_ref::<js_sys::ArrayBuffer>() {
+        return Some(Bytes::from(Uint8Array::new(buffer).to_vec()));
+    }
+    if js_sys::ArrayBuffer::is_view(value) {
+        let number = |key: &str| Reflect::get(value, &JsValue::from_str(key)).ok()?.as_f64();
+        let buffer = Reflect::get(value, &JsValue::from_str("buffer")).ok()?;
+        let view = Uint8Array::new_with_byte_offset_and_length(&buffer, number("byteOffset")? as u32, number("byteLength")? as u32);
+        return Some(Bytes::from(view.to_vec()));
+    }
+    value.as_string().map(|s| Bytes::from(s.into_bytes()))
+}
+
+/// Message of an error a body stream failed with.
+fn stream_error_message(e: &JsValue) -> String {
+    if let Some(error) = e.dyn_ref::<js_sys::Error>() {
+        return String::from(error.message());
+    }
+    e.as_string().unwrap_or_else(|| "the request body stream errored".to_string())
 }
 
 /// An `abort` listener registered on a JS `AbortSignal`; removed on drop so a

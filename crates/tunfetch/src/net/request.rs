@@ -1,11 +1,10 @@
 //! The request as seen by the fetch core, and its HTTP/1.1 serialisation.
 
-use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
-use http_body_util::Full;
 
 use super::connection::RequestForm;
 use super::http_url::{HttpUrl, UrlError};
+use super::request_body::{OutgoingBody, RequestBody};
 
 /// `redirect` mode of a fetch request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +65,7 @@ pub struct FetchRequest {
     pub url: HttpUrl,
     /// Header list in order. Names are lowercase.
     pub headers: Vec<(HeaderName, HeaderValue)>,
-    pub body: Option<Bytes>,
+    pub body: RequestBody,
     pub redirect: RedirectMode,
 }
 
@@ -79,7 +78,7 @@ impl FetchRequest {
         url: &str,
         method: &str,
         headers: Vec<(String, String)>,
-        body: Option<Vec<u8>>,
+        body: impl Into<RequestBody>,
         redirect: &str,
     ) -> Result<Self, RequestError> {
         let url = HttpUrl::parse(url)?;
@@ -90,12 +89,12 @@ impl FetchRequest {
             .map(|(name, value)| parse_header(&name, &value))
             .collect::<Result<Vec<_>, _>>()?;
         let redirect = RedirectMode::parse(redirect)?;
-        Ok(FetchRequest { method, url, headers, body: body.map(Bytes::from), redirect })
+        Ok(FetchRequest { method, url, headers, body: body.into(), redirect })
     }
 
     /// Simple GET request (mainly for tests).
     pub fn get(url: &str) -> Result<Self, RequestError> {
-        Self::from_parts(url, "GET", Vec::new(), None, "follow")
+        Self::from_parts(url, "GET", Vec::new(), RequestBody::None, "follow")
     }
 
     pub fn header(&self, name: &str) -> Option<&HeaderValue> {
@@ -125,7 +124,7 @@ pub fn latin1_string(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
-/// Serialise a request hop for hyper.
+/// Serialise a request hop for hyper, with `body` (taken from `req.body`).
 ///
 /// `form` selects origin-form vs absolute-form request target;
 /// `proxy_authorization` adds a `Proxy-Authorization` header (absolute-form
@@ -136,11 +135,16 @@ pub fn latin1_string(bytes: &[u8]) -> String {
 /// URL carries no credentials of its own. Origin-form requests reach the
 /// origin server itself (directly or through a tunnel), so proxy credentials
 /// are never sent there.
+///
+/// Framing follows workerd: buffered bodies get a `Content-Length` (also `0`
+/// for body-less requests, except GET/HEAD); streams get one only when their
+/// length is known, otherwise hyper sends them with `Transfer-Encoding: chunked`.
 pub fn build_http_request(
     req: &FetchRequest,
     form: RequestForm,
     proxy_authorization: Option<&str>,
-) -> Result<http::Request<Full<Bytes>>, http::Error> {
+    body: OutgoingBody,
+) -> Result<http::Request<OutgoingBody>, http::Error> {
     let target = match form {
         RequestForm::Origin => req.url.origin_form(),
         RequestForm::Absolute => req.url.absolute_form(),
@@ -168,21 +172,22 @@ pub fn build_http_request(
         builder = builder.header(http::header::PROXY_AUTHORIZATION, credentials);
     }
 
-    // Like workerd: `Content-Length` is always sent, except for body-less
-    // GET/HEAD requests (hyper alone would omit `Content-Length: 0`).
-    let body = req.body.clone().unwrap_or_default();
-    let bodiless_get = body.is_empty() && (req.method == http::Method::GET || req.method == http::Method::HEAD);
-    if !bodiless_get {
-        builder = builder.header(http::header::CONTENT_LENGTH, body.len());
+    // hyper alone would omit `Content-Length: 0`.
+    let bodiless_get = req.body.is_none() && (req.method == http::Method::GET || req.method == http::Method::HEAD);
+    if let Some(length) = req.body.content_length().filter(|_| !bodiless_get) {
+        builder = builder.header(http::header::CONTENT_LENGTH, length);
     }
 
-    builder.body(Full::new(body))
+    builder.body(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    use bytes::Bytes;
+    use crate::net::request_body::tests::chunks;
 
     fn req(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> FetchRequest {
         FetchRequest::from_parts(
@@ -195,12 +200,28 @@ mod tests {
         .unwrap()
     }
 
-    fn header<'a>(r: &'a http::Request<Full<Bytes>>, name: &str) -> Vec<&'a str> {
+    fn header<'a>(r: &'a http::Request<OutgoingBody>, name: &str) -> Vec<&'a str> {
         r.headers().get_all(name).iter().map(|v| v.to_str().unwrap()).collect()
     }
 
-    fn body_of(r: http::Request<Full<Bytes>>) -> Bytes {
+    fn body_of(r: http::Request<OutgoingBody>) -> Bytes {
         futures::executor::block_on(r.into_body().collect()).unwrap().to_bytes()
+    }
+
+    /// `build_http_request` with the request's own body.
+    fn build_http(req: &FetchRequest, form: RequestForm, auth: Option<&str>) -> Result<http::Request<OutgoingBody>, http::Error> {
+        build_http_request(req, form, auth, req.body.outgoing().unwrap())
+    }
+
+    fn stream_req(method: &str, headers: &[(&str, &str)], length: Option<u64>) -> FetchRequest {
+        FetchRequest::from_parts(
+            "http://a.com/up",
+            method,
+            headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            RequestBody::stream(chunks(vec![Ok(b"ab"), Ok(b"c")]), length),
+            "follow",
+        )
+        .unwrap()
     }
 
     // --- from_parts validation -------------------------------------------
@@ -225,26 +246,26 @@ mod tests {
 
     #[test]
     fn from_parts_rejects_invalid_method() {
-        let err = FetchRequest::from_parts("http://a.com/", "GE T", vec![], None, "follow").unwrap_err();
+        let err = FetchRequest::from_parts("http://a.com/", "GE T", vec![], RequestBody::None, "follow").unwrap_err();
         assert!(matches!(err, RequestError::InvalidMethod(_)));
     }
 
     #[test]
     fn from_parts_rejects_non_http_url() {
-        let err = FetchRequest::from_parts("ftp://a.com/", "GET", vec![], None, "follow").unwrap_err();
+        let err = FetchRequest::from_parts("ftp://a.com/", "GET", vec![], RequestBody::None, "follow").unwrap_err();
         assert_eq!(err.to_string(), "Fetch API cannot load: ftp://a.com/");
     }
 
     #[test]
     fn from_parts_rejects_invalid_header_name() {
-        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("bad name".into(), "v".into())], None, "follow")
+        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("bad name".into(), "v".into())], RequestBody::None, "follow")
             .unwrap_err();
         assert!(matches!(err, RequestError::InvalidHeaderName(_)));
     }
 
     #[test]
     fn from_parts_rejects_header_value_with_newline() {
-        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("x".into(), "a\r\nb".into())], None, "follow")
+        let err = FetchRequest::from_parts("http://a.com/", "GET", vec![("x".into(), "a\r\nb".into())], RequestBody::None, "follow")
             .unwrap_err();
         assert!(matches!(err, RequestError::InvalidHeaderValue(_)));
     }
@@ -272,7 +293,7 @@ mod tests {
 
     #[test]
     fn origin_form_target_and_host() {
-        let r = build_http_request(&req("http://a.com:8080/p?q=1#f", "GET", &[], None), RequestForm::Origin, None).unwrap();
+        let r = build_http(&req("http://a.com:8080/p?q=1#f", "GET", &[], None), RequestForm::Origin, None).unwrap();
         assert_eq!(r.uri().to_string(), "/p?q=1");
         assert_eq!(header(&r, "host"), ["a.com:8080"]);
         assert!(body_of(r).is_empty());
@@ -280,20 +301,20 @@ mod tests {
 
     #[test]
     fn absolute_form_target() {
-        let r = build_http_request(&req("http://a.com/p?q=1", "GET", &[], None), RequestForm::Absolute, None).unwrap();
+        let r = build_http(&req("http://a.com/p?q=1", "GET", &[], None), RequestForm::Absolute, None).unwrap();
         assert_eq!(r.uri().to_string(), "http://a.com/p?q=1");
         assert_eq!(header(&r, "host"), ["a.com"]);
     }
 
     #[test]
     fn ipv6_host_header() {
-        let r = build_http_request(&req("http://[::1]:9/", "GET", &[], None), RequestForm::Origin, None).unwrap();
+        let r = build_http(&req("http://[::1]:9/", "GET", &[], None), RequestForm::Origin, None).unwrap();
         assert_eq!(header(&r, "host"), ["[::1]:9"]);
     }
 
     #[test]
     fn proxy_authorization_added_and_overrides_user_value() {
-        let r = build_http_request(
+        let r = build_http(
             &req("http://a.com/", "GET", &[("proxy-authorization", "user")], None),
             RequestForm::Absolute,
             Some("Basic dXNlcjpwYXNz"),
@@ -307,7 +328,7 @@ mod tests {
         // Origin-form requests go to the origin (direct, or through a CONNECT /
         // SOCKS tunnel): proxy credentials must never leak there.
         for creds in [None, Some("Basic dXNlcjpwYXNz")] {
-            let r = build_http_request(
+            let r = build_http(
                 &req("http://a.com/", "GET", &[("Proxy-Authorization", "Basic c2VjcmV0"), ("x-a", "1")], None),
                 RequestForm::Origin,
                 creds,
@@ -320,7 +341,7 @@ mod tests {
 
     #[test]
     fn user_proxy_authorization_kept_in_absolute_form_without_proxy_credentials() {
-        let r = build_http_request(
+        let r = build_http(
             &req("http://a.com/", "GET", &[("proxy-authorization", "Bearer mine")], None),
             RequestForm::Absolute,
             None,
@@ -331,7 +352,7 @@ mod tests {
 
     #[test]
     fn user_headers_preserved_including_repeats() {
-        let r = build_http_request(
+        let r = build_http(
             &req("http://a.com/", "GET", &[("authorization", "Bearer t"), ("x-a", "1"), ("x-a", "2")], None),
             RequestForm::Origin,
             None,
@@ -343,7 +364,7 @@ mod tests {
 
     #[test]
     fn controlled_headers_are_ignored() {
-        let r = build_http_request(
+        let r = build_http(
             &req(
                 "http://a.com/",
                 "PUT",
@@ -364,7 +385,7 @@ mod tests {
     #[test]
     fn content_length_rules() {
         let cl = |method: &str, body: Option<&[u8]>| {
-            let r = build_http_request(&req("http://a.com/", method, &[], body), RequestForm::Origin, None).unwrap();
+            let r = build_http(&req("http://a.com/", method, &[], body), RequestForm::Origin, None).unwrap();
             header(&r, "content-length").into_iter().map(String::from).collect::<Vec<_>>()
         };
         assert!(cl("GET", None).is_empty());
@@ -378,7 +399,7 @@ mod tests {
 
     #[test]
     fn body_and_method_carried() {
-        let r = build_http_request(
+        let r = build_http(
             &req("http://a.com/api", "POST", &[("content-type", "application/json")], Some(b"{\"k\":1}")),
             RequestForm::Origin,
             None,
@@ -387,5 +408,30 @@ mod tests {
         assert_eq!(r.method(), http::Method::POST);
         assert_eq!(header(&r, "content-type"), ["application/json"]);
         assert_eq!(&body_of(r)[..], b"{\"k\":1}");
+    }
+
+    #[test]
+    fn stream_body_without_length_has_no_content_length() {
+        // hyper then frames it with Transfer-Encoding: chunked (like workerd),
+        // and a user supplied Content-Length is ignored (like workerd).
+        let r = build_http(&stream_req("POST", &[("content-length", "3")], None), RequestForm::Origin, None).unwrap();
+        assert!(header(&r, "content-length").is_empty());
+        assert!(header(&r, "transfer-encoding").is_empty());
+        assert_eq!(http_body::Body::size_hint(r.body()).exact(), None);
+        assert_eq!(&body_of(r)[..], b"abc");
+    }
+
+    #[test]
+    fn stream_body_with_known_length_has_content_length() {
+        let r = build_http(&stream_req("PUT", &[], Some(3)), RequestForm::Origin, None).unwrap();
+        assert_eq!(header(&r, "content-length"), ["3"]);
+        assert_eq!(&body_of(r)[..], b"abc");
+    }
+
+    #[test]
+    fn stream_body_can_only_be_taken_once() {
+        let r = stream_req("POST", &[], None);
+        assert!(r.body.outgoing().is_some());
+        assert!(r.clone().body.outgoing().is_none());
     }
 }

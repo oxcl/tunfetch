@@ -30,6 +30,7 @@ web-sys = { version = "0.3.103", features = [
     "AddEventListenerOptions",
     "EventTarget",
     "ReadableStream",
+    "ReadableStreamDefaultReader",
 ] }
 tokio = { version = "1", features = ["io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -60,7 +61,7 @@ ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 rustls-pki-types = { version = "1", features = ["web"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "time", "sync"] }
 futures = "0.3"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "crypto"] }
 

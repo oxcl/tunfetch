@@ -13,6 +13,7 @@ pub mod fetch;
 pub mod http_url;
 pub mod redirect;
 pub mod request;
+pub mod request_body;
 pub mod rt;
 pub mod host;
 pub mod tls;
