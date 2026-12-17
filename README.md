@@ -8,13 +8,13 @@ standard `Response`; it also accepts a `proxy` option, and `tls` options for cus
 ## 📦 Install
 
 ```sh
-npm install tunfetch
+npm install tunfetch-wasm
 ```
 
 ## 🚀 Usage
 
 ```js
-import { tunfetch } from "tunfetch"; // or: import tunfetch from "tunfetch";
+import { tunfetch } from "tunfetch-wasm"; // or: import tunfetch from "tunfetch-wasm";
 
 export default {
   async fetch(request, env) {

@@ -1,4 +1,4 @@
-import { tunfetch } from "tunfetch";
+import { tunfetch } from "tunfetch-wasm";
 
 // Set the proxy with: npx wrangler secret put PROXY_URL
 // e.g. socks5://user:pass@proxy.example.com:1080 or http://user:pass@proxy.example.com:8080

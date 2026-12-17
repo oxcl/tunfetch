@@ -1,13 +1,9 @@
 # Changelog
 
-All notable changes to `tunfetch` (published as `tunfetch-wasm` up to 0.2.0) are documented here. The project follows
+All notable changes to `tunfetch-wasm` are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
 ## 0.3.0 - 2026-12-17
-
-### Changed
-
-- The npm package is now published as `tunfetch` (previously `tunfetch-wasm`).
 
 ### Added
 
