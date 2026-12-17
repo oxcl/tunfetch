@@ -1,9 +1,0 @@
-{
-  // Runs tunfetch on real Cloudflare against a real proxy.
-  // Secrets: PROBE_TOKEN, PROXY_HOSTPORT ("host:port"), PROXY_AUTH ("user:pass")
-  "name": "tunfetch-real-world-check",
-  "main": "src/index.js",
-  "compatibility_date": "2026-12-01",
-  "workers_dev": true,
-  "observability": { "enabled": true }
-}
