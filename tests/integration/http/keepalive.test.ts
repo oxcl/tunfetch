@@ -129,4 +129,23 @@ describe.each(MODES)("$name", (mode) => {
       expect(mineAgain.conn).toBe(mine.conn);
     }
   });
+
+  it("a request that cannot be resent works after another incoming request left idle connections", async () => {
+    // A connection of a finished request must never be picked up by another
+    // one. For a GET that would go unnoticed (the failed attempt is retried
+    // on a fresh connection), a streamed POST cannot be retried and fails.
+    const sequence = { url: `${mode.echoBase}/conn`, n: 2, options: mode.options };
+    for (let i = 0; i < 3; i++) {
+      await SELF.fetch("http://worker/sequence", { method: "POST", body: JSON.stringify(sequence) });
+      const res = await SELF.fetch("http://worker/upload", {
+        method: "POST",
+        body: JSON.stringify({ url: `${mode.echoBase}/echo`, options: mode.options }),
+      });
+      const result = (await res.json()) as { status?: number; body?: string; error?: string };
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(200);
+      const echoed = JSON.parse(result.body!) as { size: number };
+      expect(echoed.size).toBe(5);
+    }
+  });
 });

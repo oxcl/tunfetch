@@ -5,7 +5,10 @@
 //! the [`Scope`] it was opened in, and is only handed out while that scope is
 //! current, i.e. to later or concurrent `tunfetch()` calls made while
 //! handling the same incoming request. Connections of other (or finished)
-//! requests are never touched; they age out after the idle timeout.
+//! requests are never used (a finished request's sockets are dead, and using
+//! one from another request fails mid-flight and makes workerd warn about a
+//! promise resolved from a different request context); they are only
+//! dropped, without being closed, when evicted or expired.
 //!
 //! wasm-independent: the binding layer supplies a scope backed by a
 //! request-bound JS object; unit tests use [`tests::TestScope`].
@@ -24,6 +27,8 @@ use super::transport::{ConnectionKey, RequestForm};
 /// The request context a connection belongs to.
 pub trait Scope {
     /// Whether code is currently running on behalf of this scope's request.
+    /// Must be false for finished requests too, and must not have side
+    /// effects on the other request.
     fn is_current(&self) -> bool;
 }
 

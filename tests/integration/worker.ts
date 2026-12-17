@@ -10,6 +10,10 @@
 //              calls (bodies read), answers { conns: [X-Conn-Id...], statuses };
 //              each call to it is a separate incoming request (own
 //              connections).
+//   /upload    POST { url, options }: one tunfetch(url, { method: "POST",
+//              ...options }) call with a streamed body ("hello", which cannot
+//              be resent), answers { status, body }, or { error } when it
+//              rejects.
 import { tunfetch } from "../../crates/tunfetch/pkg/tunfetch";
 
 const FORWARD_HEADERS = ["x-forward-to", "x-tunfetch-options"];
@@ -35,6 +39,21 @@ export default {
         conns.push(res.headers.get("x-conn-id"));
       }
       return Response.json({ conns, statuses });
+    }
+    if (url.pathname === "/upload") {
+      const { url: target, options } = (await request.json()) as { url: string; options: object };
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("hello"));
+          controller.close();
+        },
+      });
+      try {
+        const res = await tunfetch(target, { ...options, method: "POST", body, duplex: "half" } as RequestInit);
+        return Response.json({ status: res.status, body: await res.text() });
+      } catch (e) {
+        return Response.json({ error: String(e) });
+      }
     }
     return new Response("OK");
   },

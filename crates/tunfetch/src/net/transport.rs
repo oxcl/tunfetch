@@ -247,23 +247,38 @@ pub fn socket_hostname(host: &str) -> String {
 /// and touching another request's socket can break it for its owner, so
 /// sockets and pooled connections remember their scope.
 ///
-/// Backed by an `AbortSignal` created in the scope: its `aborted` getter
-/// throws synchronously when read from any other request (verified in
-/// workerd), without affecting the signal.
-pub struct JsScope(web_sys::AbortSignal);
+/// Backed by one end of a `WebSocketPair` created in the scope: workerd
+/// binds a WebSocket to the request that created it, and reading its
+/// `readyState` throws synchronously in any other request, finished or not,
+/// without any side effect (verified in workerd). An `AbortSignal` is no
+/// substitute: its getters never throw, so a finished request's pooled
+/// connection would pass for current and be used from another request.
+pub struct JsScope(wasm_bindgen::JsValue);
 
 impl JsScope {
     /// The scope of the code running now.
     pub fn current() -> std::io::Result<Self> {
-        let controller = web_sys::AbortController::new()
-            .map_err(|_| std::io::Error::other("could not create an AbortController"))?;
-        Ok(JsScope(controller.signal()))
+        Self::create().map(JsScope).map_err(|e| {
+            std::io::Error::other(format!("could not create a request scope: {}", describe(&e)))
+        })
     }
+
+    fn create() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        let ctor: js_sys::Function = js_sys::Reflect::get(&global, &JsValue::from_str("WebSocketPair"))?.dyn_into()?;
+        let pair = js_sys::Reflect::construct(&ctor, &js_sys::Array::new())?;
+        js_sys::Reflect::get(&pair, &JsValue::from_str("0"))
+    }
+}
+
+fn describe(e: &wasm_bindgen::JsValue) -> String {
+    e.as_string().unwrap_or_else(|| format!("{e:?}"))
 }
 
 impl super::pool::Scope for JsScope {
     fn is_current(&self) -> bool {
-        js_sys::Reflect::get(&self.0, &wasm_bindgen::JsValue::from_str("aborted")).is_ok()
+        js_sys::Reflect::get(&self.0, &wasm_bindgen::JsValue::from_str("readyState")).is_ok()
     }
 }
 
