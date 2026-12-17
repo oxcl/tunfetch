@@ -36,6 +36,11 @@ export interface Mode {
   base: string;
   /** the same httpbin on a different origin (127.0.0.1) */
   altBase: string;
+  /**
+   * The Node echo server (support/echo-server.ts) for this mode: reports the
+   * request framing and the connection it arrived on.
+   */
+  echoBase: string;
   /** the options this mode adds to every request */
   options: ModeOptions;
   /**
@@ -51,8 +56,8 @@ export interface Mode {
 export const CA = inject("testCaPem");
 const tlsCa = { ca: CA };
 
-const HTTP = { base: inject("httpbinUrl"), altBase: inject("httpbinAltUrl") };
-const HTTPS = { base: inject("httpsbinUrl"), altBase: inject("httpsbinAltUrl") };
+const HTTP = { base: inject("httpbinUrl"), altBase: inject("httpbinAltUrl"), echoBase: inject("echoUrl") };
+const HTTPS = { base: inject("httpsbinUrl"), altBase: inject("httpsbinAltUrl"), echoBase: inject("echosUrl") };
 
 export const PROXIES = {
   http: inject("httpProxyOpen"),

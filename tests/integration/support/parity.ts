@@ -23,6 +23,8 @@ export interface Ctx {
   base: string;
   /** same httpbin on the other origin (127.0.0.1) */
   altBase: string;
+  /** the echo server (support/echo-server.ts): http://localhost:18090 natively */
+  echoBase: string;
   /** the mode, undefined for the native run */
   mode?: Mode;
 }
@@ -54,6 +56,7 @@ const NATIVE: Ctx = {
   fetch: nativeFetch,
   base: inject("httpbinUrl"),
   altBase: inject("httpbinAltUrl"),
+  echoBase: inject("echoUrl"),
 };
 
 /** Describes a thrown value without its (implementation specific) message. */
@@ -77,13 +80,16 @@ export async function observe(run: Run, ctx: Ctx): Promise<unknown> {
 export function normalize(value: unknown, ctx: Ctx): unknown {
   const host = new URL(ctx.base).host;
   const altHost = new URL(ctx.altBase).host;
+  const echoHost = new URL(ctx.echoBase).host;
   const replacements: [string, string][] = [
     [ctx.base, "<base>"],
     [ctx.altBase, "<alt>"],
+    [ctx.echoBase, "<echo>"],
     [encodeURIComponent(ctx.base), "<base>"],
     [encodeURIComponent(ctx.altBase), "<alt>"],
     [host, "<host>"],
     [altHost, "<althost>"],
+    [echoHost, "<echohost>"],
   ];
   const fix = (v: unknown): unknown => {
     if (typeof v === "string") {
@@ -147,7 +153,7 @@ export function runParity(cases: Case[], modes: Mode[] = MODES) {
   });
 
   describe.each(modes)("$name", (mode) => {
-    const ctx: Ctx = { fetch: mode.fetch, base: mode.base, altBase: mode.altBase, mode };
+    const ctx: Ctx = { fetch: mode.fetch, base: mode.base, altBase: mode.altBase, echoBase: mode.echoBase, mode };
     for (const c of cases) {
       if (c.only && !c.only(mode)) continue;
       it(c.name, async () => {
@@ -214,6 +220,26 @@ export async function echo(res: Response, headerNames: string[] = []) {
     json: data.json,
     headers: pickEchoedHeaders(data.headers ?? {}, headerNames),
   };
+}
+
+/** The echo server's description of a request (support/echo-server.ts /echo). */
+export interface EchoedRequest {
+  method: string;
+  path: string;
+  framing: "chunked" | "content-length" | "none";
+  contentLength: string | null;
+  transferEncoding: string | null;
+  size: number;
+  sha256: string;
+  headers: [string, string][];
+  conn: number;
+}
+
+/** How a request body arrived at the echo server (framing, length, digest). */
+export async function framing(res: Response) {
+  if (res.status !== 200) return { status: res.status };
+  const e = (await res.json()) as EchoedRequest;
+  return { status: res.status, method: e.method, framing: e.framing, contentLength: e.contentLength, size: e.size, sha256: e.sha256 };
 }
 
 export async function sha256(buf: ArrayBuffer | Uint8Array): Promise<string> {

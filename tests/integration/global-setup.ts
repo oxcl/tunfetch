@@ -3,6 +3,7 @@ import path from "node:path";
 import { GenericContainer, Wait, type StartedTestContainer } from "testcontainers";
 import type { TestProject } from "vitest/node";
 import { PORTS, CREDENTIALS } from "./config";
+import { startEchoServer } from "./support/echo-server";
 
 declare module "vitest" {
   interface ProvidedContext {
@@ -32,6 +33,10 @@ declare module "vitest" {
     socks5ProxyAuth: string;
     /** gost HTTP proxy over TLS with basic auth (CREDENTIALS.httpsProxy), URL without credentials */
     httpsProxyAuth: string;
+    /** Node echo server (support/echo-server.ts): http://localhost:18090 */
+    echoUrl: string;
+    /** the same echo server over TLS (test CA): https://localhost:18493 */
+    echosUrl: string;
     /** value of TUNFETCH_MODES (comma separated mode kinds/names), "" = all */
     modeFilter: string;
     /** TUNFETCH_PARITY_DUMP=1: parity suites log the native observations */
@@ -150,9 +155,24 @@ export default async function setup({ provide }: TestProject) {
     httpsProxyPromise,
   ]);
   containers = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
-  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  const echoResults = await Promise.allSettled([
+    startEchoServer(PORTS.echoHttp),
+    startEchoServer(PORTS.echoHttps, {
+      key: readFileSync(cert("server.key"), "utf8"),
+      cert: readFileSync(cert("server.pem"), "utf8"),
+    }),
+  ]);
+  const echoServers = echoResults.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  const failed = [...results, ...echoResults].find((r): r is PromiseRejectedResult => r.status === "rejected");
+  const stopEchoServers = () =>
+    Promise.all(
+      echoServers.map((s) => new Promise((resolve) => {
+        s.closeAllConnections();
+        s.close(resolve);
+      })),
+    );
   if (failed) {
-    await Promise.all(containers.map((c) => c.stop()));
+    await Promise.all([...containers.map((c) => c.stop()), stopEchoServers()]);
     throw failed.reason;
   }
 
@@ -172,12 +192,14 @@ export default async function setup({ provide }: TestProject) {
   provide("socks5ProxyOpen", `socks5://localhost:${PORTS.socks5Open}`);
   provide("socks5ProxyAuth", `socks5://localhost:${PORTS.socks5Auth}`);
   provide("httpsProxyAuth", `https://localhost:${PORTS.httpsProxyAuth}`);
+  provide("echoUrl", `http://localhost:${PORTS.echoHttp}`);
+  provide("echosUrl", `https://localhost:${PORTS.echoHttps}`);
   provide("modeFilter", process.env.TUNFETCH_MODES ?? "");
   provide("parityDump", process.env.TUNFETCH_PARITY_DUMP === "1");
   provide("benchIterations", process.env.TUNFETCH_BENCH_N ?? "");
 
   return async () => {
     console.log("Stopping containers...");
-    await Promise.all(containers.map((c) => c.stop()));
+    await Promise.all([...containers.map((c) => c.stop()), stopEchoServers()]);
   };
 }

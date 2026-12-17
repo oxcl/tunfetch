@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { parityCase, runParity, echo } from "../support/parity";
+import { parityCase, runParity, echo, squidForwards } from "../support/parity";
 
 // Request body types accepted by Workers fetch, with the Content-Type and
 // Content-Length the server sees.
@@ -121,9 +121,10 @@ runParity([
     ),
   ),
 
-  // Native fetch sends a stream body with Transfer-Encoding: chunked, which
-  // httpbin refuses (501). tunfetch's core buffers the body (see the brief)
-  // and sends a Content-Length, so the request succeeds there.
+  // Native fetch streams the body with Transfer-Encoding: chunked, which
+  // httpbin refuses (501); tunfetch streams it the same way. Framing and
+  // large streamed uploads are covered against the echo server in
+  // parity/upload.test.ts and http/upload.test.ts.
   parityCase(
     "ReadableStream body",
     async ({ fetch, base }) => {
@@ -147,16 +148,9 @@ runParity([
     },
     {
       native: (o) => expect(o.value).toEqual({ status: 501, chunkedRefused: true }),
-      expectFor: (mode) =>
-        mode.kind === "direct"
-          ? undefined
-          : {
-              value: {
-                status: 200,
-                data: "stream-chunk-three",
-                headers: { "content-type": "text/plain", "content-length": "18" },
-              },
-            },
+      // squid may forward a small chunked body that arrived in one piece with
+      // a Content-Length, which httpbin then accepts
+      only: (mode) => !squidForwards(mode),
     },
   ),
 

@@ -1,7 +1,9 @@
 // Request normalisation: every input/body/header form must reach the server
 // exactly as native fetch() sends it.
-import { describe, it, expect } from "vitest";
-import { HTTPBIN, both, core } from "./helpers";
+import { describe, it, expect, inject } from "vitest";
+import { HTTPBIN, both, core, native } from "./helpers";
+
+const ECHO = inject("echoUrl");
 
 async function echo(res: Response) {
   expect(res.status).toBe(200);
@@ -83,18 +85,21 @@ describe("body types", () => {
     expect(c.contentLength).toBe("0");
   });
 
-  it("ReadableStream (buffered by the core)", async () => {
-    const stream = new ReadableStream({
-      start(ctl) {
-        ctl.enqueue(new TextEncoder().encode("chunk-1,"));
-        ctl.enqueue(new TextEncoder().encode("chunk-2"));
-        ctl.close();
-      },
-    });
-    const res = await core(`${HTTPBIN}/anything`, { method: "POST", body: stream, duplex: "half" } as any);
-    const data = await res.json();
-    expect(data.data).toBe("chunk-1,chunk-2");
-    expect(data.headers["Content-Length"]).toBe("15");
+  it("ReadableStream (streamed, chunked like native)", async () => {
+    const make = () =>
+      new ReadableStream({
+        start(ctl) {
+          ctl.enqueue(new TextEncoder().encode("chunk-1,"));
+          ctl.enqueue(new TextEncoder().encode("chunk-2"));
+          ctl.close();
+        },
+      });
+    const init = () => ({ method: "POST", body: make(), duplex: "half" }) as RequestInit;
+    const [n, c] = await Promise.all([native(`${ECHO}/echo`, init()), core(`${ECHO}/echo`, init() as any)]);
+    const [nb, cb] = await Promise.all([n.json(), c.json()]);
+    expect(nb).toMatchObject({ method: "POST", framing: "chunked", size: 15 });
+    // squid (which forwards these requests) may re-frame small bodies
+    expect(cb).toMatchObject({ method: "POST", size: 15, sha256: nb.sha256 });
   });
 });
 

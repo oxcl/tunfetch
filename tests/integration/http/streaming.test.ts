@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { MODES } from "../support/modes";
+import { sha256, squidForwards } from "../support/parity";
 
 describe.each(MODES)("$name", (mode) => {
   const BASE = mode.base;
@@ -69,128 +70,46 @@ describe.each(MODES)("$name", (mode) => {
   // ---------------------------------------------------------------------------
   // 2. Input streaming – request body as ReadableStream
   //
-  // httpbin runs behind nginx which does not support chunked transfer encoding
-  // for POST bodies from Workers. We therefore build a single-buffer body from
-  // the stream chunks and send it as a regular request to prove the data
-  // integrity, then test that a ReadableStream body is at least accepted.
+  // httpbin refuses chunked request bodies (501), so stream uploads go to the
+  // echo server, which reports what it received. Large uploads, aborts and
+  // erroring sources are covered in upload.test.ts.
   // ---------------------------------------------------------------------------
   describe("input streaming (request body)", () => {
+    const ECHO = mode.echoBase;
+    const enc = new TextEncoder();
+    const streamOf = (parts: string[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const p of parts) controller.enqueue(enc.encode(p));
+          controller.close();
+        },
+      });
+
     it("sends a ReadableStream as request body", async () => {
       const payload = "hello from streaming input";
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode(payload));
-          controller.close();
-        },
-      });
-
-      // Collect the stream into a single buffer (simulating what a runtime does
-      // when the server doesn't support chunked encoding) and send it.
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const totalLen = chunks.reduce((n, c) => n + c.length, 0);
-      const combined = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const c of chunks) {
-        combined.set(c, offset);
-        offset += c.length;
-      }
-
-      const res = await mode.fetch(`${BASE}/post`, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: combined,
-      });
-
+      const res = await mode.fetch(`${ECHO}/echo`, { method: "POST", body: streamOf([payload]) });
       expect(res.status).toBe(200);
-      const data = await res.json();
-      expect(data.data).toBe(payload);
+      const data = (await res.json()) as any;
+      expect(data.size).toBe(payload.length);
+      // squid may re-frame a small body that arrives in one piece
+      if (!squidForwards(mode)) expect(data.framing).toBe("chunked");
     });
 
-    it("sends chunked input body that server receives in full", async () => {
-      const chunk1 = "chunk-one-";
-      const chunk2 = "chunk-two-";
-      const chunk3 = "chunk-three";
-
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode(chunk1));
-          controller.enqueue(new TextEncoder().encode(chunk2));
-          controller.enqueue(new TextEncoder().encode(chunk3));
-          controller.close();
-        },
-      });
-
-      // Collect stream into single buffer
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const totalLen = chunks.reduce((n, c) => n + c.length, 0);
-      const combined = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const c of chunks) {
-        combined.set(c, offset);
-        offset += c.length;
-      }
-
-      const res = await mode.fetch(`${BASE}/post`, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: combined,
-      });
-
+    it("sends a multi-chunk stream that the server receives in full", async () => {
+      const parts = ["chunk-one-", "chunk-two-", "chunk-three"];
+      const res = await mode.fetch(`${ECHO}/echo`, { method: "POST", body: streamOf(parts) });
       expect(res.status).toBe(200);
-      const data = await res.json();
-      expect(data.data).toBe("chunk-one-chunk-two-chunk-three");
+      const data = (await res.json()) as any;
+      expect(data.size).toBe(parts.join("").length);
+      expect(data.sha256).toBe(await sha256(enc.encode(parts.join(""))));
     });
 
-    it("sends large streaming body", async () => {
-      const chunk = "x";
-      const numChunks = 1000;
-
-      const stream = new ReadableStream({
-        start(controller) {
-          for (let i = 0; i < numChunks; i++) {
-            controller.enqueue(new TextEncoder().encode(chunk));
-          }
-          controller.close();
-        },
-      });
-
-      // Collect stream into single buffer
-      const reader = stream.getReader();
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-      const totalLen = chunks.reduce((n, c) => n + c.length, 0);
-      const combined = new Uint8Array(totalLen);
-      let offset = 0;
-      for (const c of chunks) {
-        combined.set(c, offset);
-        offset += c.length;
-      }
-
-      const res = await mode.fetch(`${BASE}/post`, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain" },
-        body: combined,
-      });
-
+    it("sends a stream of many tiny chunks", async () => {
+      const parts = Array.from({ length: 1000 }, () => "x");
+      const res = await mode.fetch(`${ECHO}/echo`, { method: "POST", body: streamOf(parts) });
       expect(res.status).toBe(200);
-      const data = await res.json();
-      expect(data.data.length).toBe(numChunks);
+      const data = (await res.json()) as any;
+      expect(data.size).toBe(1000);
     });
   });
 });

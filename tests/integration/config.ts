@@ -22,6 +22,10 @@ export const PORTS = {
   socks5Open: 1080,
   socks5Auth: 1081,
   httpsProxyAuth: 3131, // HTTP proxy spoken over TLS (test cert), with auth
+
+  // Node echo server (support/echo-server.ts), started in global-setup.
+  echoHttp: 18090,
+  echoHttps: 18493,
 } as const;
 
 export const CREDENTIALS = {
