@@ -5,9 +5,29 @@ All notable changes to `tunfetch-wasm` are documented here. The project follows
 
 ## Unreleased
 
+### Added
+
+- Streaming uploads: `ReadableStream` request bodies are sent as they are read, with
+  `Transfer-Encoding: chunked` and backpressure, instead of being read into memory first.
+  Forwarded requests with a known length keep their `Content-Length`.
+- Keep-alive: `tunfetch()` calls made while handling the same incoming request, and redirect hops
+  to the same origin, reuse idle HTTP/1.1 connections to the same origin through the same proxy
+  (at most 6 idle per origin, 30 s idle timeout). Connections are never shared between incoming
+  requests. A request that fails because the server closed an idle connection is retried on a new
+  one when that is safe.
+
 ### Changed
 
 - Licensed under MIT (previously LGPL-3.0).
+- Redirects with a `ReadableStream` body follow workerd: 301/302/307/308 reject with a `TypeError`
+  (the body cannot be resent), 303 continues as a `GET` without body.
+- Aborting during an upload cancels the body stream with the abort reason; a body stream that
+  errors makes the request reject with a `TypeError`.
+
+### Fixed
+
+- Large uploads through an `https://` proxy to an `https://` target no longer stall (writes to the
+  socket are now buffered, so TLS inside TLS doesn't degrade into tiny records).
 
 ## 0.3.0 - 2026-12-17
 

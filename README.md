@@ -71,12 +71,28 @@ rules, `Authorization` dropped on cross-origin redirects, `response.redirected`/
 response bodies (streaming, `HEAD`/204/304), multiple `Set-Cookie` headers, automatic `gzip`/`br`
 decoding (like Workers, `deflate` is passed through), `AbortSignal` and errors (`TypeError`).
 
+Request bodies are streamed like native `fetch()` does: a `ReadableStream` body is sent with
+`Transfer-Encoding: chunked` as it is read, only as fast as the connection accepts it, so large
+uploads don't have to fit in memory; buffered bodies (strings, `ArrayBuffer`, `Blob`, `FormData`,
+...) and forwarded requests with a `Content-Length` keep it. A stream can only be sent once, so a
+redirect that would resend it (301, 302, 307, 308) rejects with a `TypeError`, while a 303 turns
+into a `GET` without body; buffered bodies are resent on 307/308. Aborting during an upload cancels
+the body stream with the abort reason.
+
 Differences when a proxy (or `tls`) is used:
 
-* HTTP/1.1 only, and one connection per request (no keep-alive pool across requests); each
-  redirect hop opens a new connection.
-* Request bodies are read fully into memory before sending (streams are sent with a
-  `Content-Length` instead of chunked), so very large uploads are limited by the Worker's memory.
+* HTTP/1.1 only.
+* Connections are kept alive and reused, but only within one incoming request: `tunfetch()` calls
+  made while handling the same request (one after another or at the same time), and redirect hops
+  to the same origin, share idle connections to the same origin through the same proxy. Workers do
+  not allow a connection to be used on behalf of another request, so each incoming request opens
+  its own. A connection is reused once its response body has been read to the end; at most 6 idle
+  connections per origin are kept, for up to 30 seconds.
+* A request body that errors while being sent makes the request reject with a `TypeError`
+  (workerd's `fetch()` sends what it got as if it were the whole body). Streams the runtime knows
+  the length of (`FixedLengthStream`, `blob.stream()`) are sent chunked rather than with a
+  `Content-Length`, and a `Request` input whose body is such a stream, without a `Content-Length`
+  header, is read into memory before sending.
 * `redirect: "error"` follows the Fetch spec (workerd's own `fetch()` rejects every request in
   this mode, and so does `tunfetch` without `proxy`/`tls`, since it delegates).
 * Workers-specific `cf` options and the Cloudflare cache don't apply to proxied requests.
