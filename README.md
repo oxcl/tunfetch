@@ -3,7 +3,7 @@
 ⚡ Drop-in `fetch()` replacement for [Cloudflare Workers](https://workers.cloudflare.com/) with SOCKS5, HTTP and HTTPS proxy support, built with Rust and WASM 🦀
 
 Workers' built-in `fetch()` cannot use a proxy. `tunfetch` takes the same arguments and returns a
-standard `Response`; it also accepts a `proxy` option.
+standard `Response`; it also accepts a `proxy` option, and `tls` options for custom CAs.
 
 ## 📦 Install
 
@@ -14,7 +14,7 @@ npm install tunfetch-wasm
 ## 🚀 Usage
 
 ```js
-import { tunfetch } from "tunfetch-wasm";
+import { tunfetch } from "tunfetch-wasm"; // or: import tunfetch from "tunfetch-wasm";
 
 export default {
   async fetch(request, env) {
@@ -35,16 +35,20 @@ export default {
 Without a `proxy` (and without `tls`), `tunfetch` simply calls the native `fetch()`, so it can be
 used everywhere unconditionally.
 
+Like `fetch()`, there is no built-in timeout; pass a signal, e.g.
+`tunfetch(url, { proxy, signal: AbortSignal.timeout(10_000) })`.
+
 ### 🔌 Supported proxy schemes
 
-| Scheme | Example | Notes |
-| --- | --- | --- |
-| `socks5` | `socks5://user:pass@host:1080` | username/password or no auth; hostnames are resolved by the proxy |
-| `http` | `http://user:pass@host:8080` | `CONNECT` tunnel for `https://` targets, absolute-form requests for `http://` targets |
-| `https` | `https://user:pass@host:443` | like `http`, but the connection to the proxy is TLS encrypted |
+| Scheme | Example | Default port | Notes |
+| --- | --- | --- | --- |
+| `socks5` / `socks5h` | `socks5://user:pass@host:1080` | 1080 | username/password or no auth; hostnames are always resolved by the proxy (so both schemes behave the same) |
+| `http` | `http://user:pass@host:8080` | 80 | `CONNECT` tunnel for `https://` targets, absolute-form requests for `http://` targets |
+| `https` | `https://user:pass@host:443` | 443 | like `http`, but the connection to the proxy is TLS encrypted |
 
-Credentials in the proxy URL must be percent-encoded. Both `http://` and `https://` targets work
-with every proxy type.
+Schemes are case-insensitive. Percent-encode the username and password (e.g. with
+`encodeURIComponent`). Both `http://` and `https://` targets work with every proxy type. Proxy
+credentials never appear in error messages.
 
 ### ⚙️ Options
 
@@ -53,7 +57,7 @@ with every proxy type.
 | Option | Type | Description |
 | --- | --- | --- |
 | `proxy` | `string` | Proxy URL (see above). |
-| `tls` | `{ ca?: string \| string[], rejectUnauthorized?: boolean }` | TLS settings for `https://` targets: extra trusted CA certificates (PEM), or disable verification. Passing `tls` without `proxy` makes a direct connection through tunfetch's own TLS stack. |
+| `tls` | `{ ca?: string \| string[], rejectUnauthorized?: boolean }` | TLS settings for `https://` targets: extra trusted CA certificates (PEM, added to the built-in Mozilla roots), or disable verification. Passing `tls` without `proxy` makes a direct connection through tunfetch's own TLS stack; Workers' `connect()` cannot reach Cloudflare-hosted sites directly, so use a proxy (or plain `fetch()`) for those. |
 | `proxyTls` | same as `tls` | TLS settings for the connection to an `https://` proxy. |
 
 TypeScript types are included.
@@ -67,12 +71,14 @@ rules, `Authorization` dropped on cross-origin redirects, `response.redirected`/
 response bodies (streaming, `HEAD`/204/304), multiple `Set-Cookie` headers, automatic `gzip`/`br`
 decoding (like Workers, `deflate` is passed through), `AbortSignal` and errors (`TypeError`).
 
-Differences when a proxy is used:
+Differences when a proxy (or `tls`) is used:
 
-* HTTP/1.1 only, and one connection per request (no keep-alive pool across requests).
-* Request bodies are buffered before sending (streams are sent with a `Content-Length` instead of
-  chunked).
-* `redirect: "error"` follows the Fetch spec (workerd rejects every request in this mode).
+* HTTP/1.1 only, and one connection per request (no keep-alive pool across requests); each
+  redirect hop opens a new connection.
+* Request bodies are read fully into memory before sending (streams are sent with a
+  `Content-Length` instead of chunked), so very large uploads are limited by the Worker's memory.
+* `redirect: "error"` follows the Fetch spec (workerd's own `fetch()` rejects every request in
+  this mode, and so does `tunfetch` without `proxy`/`tls`, since it delegates).
 * Workers-specific `cf` options and the Cloudflare cache don't apply to proxied requests.
 * A proxy that refuses a `CONNECT` tunnel (e.g. `407`) makes the request reject with a `TypeError`;
   for plain `http://` targets through an HTTP proxy, the proxy's response (e.g. `407`) is returned.
@@ -85,6 +91,12 @@ Differences when a proxy is used:
   X25519 / ChaCha20-Poly1305 are preferred because they are the fastest choices without hardware
   crypto. This fits easily in the Workers Paid plan limits but exceeds the Free plan's 10 ms CPU
   budget for most HTTPS requests.
+
+## 📋 Requirements
+
+* Cloudflare Workers (or `wrangler dev` / workerd locally). No compatibility flags are needed.
+* The package adds about 600 KB (gzip) to your Worker, which fits the Free plan's size limit, but
+  see the CPU note above: the Workers Paid plan is recommended for HTTPS through a proxy.
 
 ## ⚙️ How it works
 
@@ -103,11 +115,13 @@ binding layer exposes it to JavaScript.
 ```sh
 ./crates/tunfetch/build.sh   # build the npm package into crates/tunfetch/pkg (don't use wasm-pack directly)
 npm run test:unit            # cargo test
-npm run test:integration     # end-to-end tests in workerd (needs Docker: httpbin, squid and gost containers)
+npm run test:integration     # end-to-end tests in workerd (needs a running Docker daemon)
 ```
 
-The integration suite runs every HTTP test for each mode (direct, HTTP proxy, HTTPS proxy, SOCKS5
-proxy, each with `http://` and `https://` targets) and compares behaviour with the native `fetch()`.
+The integration suite starts its own containers (httpbin, squid and gost), runs every HTTP test
+for each mode (direct, HTTP proxy, HTTPS proxy, SOCKS5 proxy, each with `http://` and `https://`
+targets) and compares behaviour with the native `fetch()`. `TUNFETCH_BENCH=1` runs only
+the TLS cost benchmarks in `tests/integration/bench` instead.
 
 ## 📄 License
 

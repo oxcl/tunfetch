@@ -8,7 +8,8 @@ export interface TunfetchTlsOptions {
 
 export interface TunfetchInit extends RequestInit {
   /**
-   * Proxy URL: `http://`, `https://` or `socks5://`, with optional
+   * Proxy URL: `http://`, `https://`, `socks5://` or `socks5h://` (an alias:
+   * hostnames are always resolved by the proxy), with optional
    * percent-encoded `user:pass@` credentials.
    */
   proxy?: string;
@@ -16,7 +17,10 @@ export interface TunfetchInit extends RequestInit {
   tls?: TunfetchTlsOptions;
   /** TLS settings for the connection to an `https://` proxy. */
   proxyTls?: TunfetchTlsOptions;
-  /** Also supports `"error"` (Workers fetch() does not). */
+  /**
+   * Also supports `"error"` when `proxy` or `tls` is set (Workers fetch()
+   * rejects every request with `redirect: "error"`).
+   */
   redirect?: "follow" | "manual" | "error";
 }
 

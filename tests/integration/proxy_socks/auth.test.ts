@@ -26,6 +26,14 @@ describe("SOCKS5 proxy - username/password auth", () => {
     expect(res.status).toBe(200);
   });
 
+  it("accepts the socks5h:// alias (and any scheme case)", async () => {
+    for (const scheme of ["socks5h", "SOCKS5H", "Socks5"]) {
+      const proxy = withCredentials(PROXY_URL, user, pass).replace(/^socks5:/, `${scheme}:`);
+      const res = await tunfetch(`${HTTPSBIN_URL}/get`, { proxy, tls: { ca: CA } });
+      expect(res.status).toBe(200);
+    }
+  });
+
   it("rejects with TypeError on a wrong password", async () => {
     await expect(
       tunfetch(`${HTTPBIN_URL}/get`, { proxy: withCredentials(PROXY_URL, user, "wrong") }),

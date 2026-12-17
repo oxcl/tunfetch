@@ -31,7 +31,7 @@ impl std::fmt::Debug for Proxy {
 pub enum ProxyError {
     /// The URL's scheme is not supported (the scheme only, or a placeholder
     /// when it cannot be shown safely).
-    #[error("invalid proxy scheme: {0} (expected http://, https:// or socks5://)")]
+    #[error("invalid proxy scheme: {0} (expected http://, https://, socks5:// or socks5h://)")]
     InvalidScheme(String),
 
     #[error("proxy URL has no host")]
@@ -45,15 +45,16 @@ impl Proxy {
     pub fn from_url(url: &str) -> Result<Self, ProxyError> {
         let url = url.trim();
 
-        // Extract scheme
-        let (scheme, rest) = if let Some(s) = url.strip_prefix("socks5://") {
-            (ProxyScheme::Socks5, s)
-        } else if let Some(s) = url.strip_prefix("https://") {
-            (ProxyScheme::Https, s)
-        } else if let Some(s) = url.strip_prefix("http://") {
-            (ProxyScheme::Http, s)
-        } else {
-            return Err(ProxyError::InvalidScheme(describe_scheme(url)));
+        // Extract scheme (case-insensitive). socks5h:// is accepted as an
+        // alias: hostnames are always resolved by the SOCKS5 proxy.
+        let (scheme_str, rest) = url
+            .split_once("://")
+            .ok_or_else(|| ProxyError::InvalidScheme(describe_scheme(url)))?;
+        let scheme = match scheme_str.to_ascii_lowercase().as_str() {
+            "socks5" | "socks5h" => ProxyScheme::Socks5,
+            "https" => ProxyScheme::Https,
+            "http" => ProxyScheme::Http,
+            _ => return Err(ProxyError::InvalidScheme(describe_scheme(url))),
         };
 
         // Split off userinfo: it ends at the last '@'. Credentials may contain
@@ -171,6 +172,31 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socks5h_is_an_alias_for_socks5() {
+        // tunfetch always lets the proxy resolve hostnames, which is what
+        // socks5h:// means in curl and most proxy tooling.
+        let proxy = Proxy::from_url("socks5h://user:pass@proxy.example.com").unwrap();
+        assert!(matches!(proxy.scheme, ProxyScheme::Socks5));
+        assert_eq!(proxy.host, "proxy.example.com");
+        assert_eq!(proxy.port, 1080);
+        assert_eq!(proxy.username.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn scheme_is_case_insensitive() {
+        assert!(matches!(Proxy::from_url("SOCKS5://p:1").unwrap().scheme, ProxyScheme::Socks5));
+        assert!(matches!(Proxy::from_url("Socks5H://p:1").unwrap().scheme, ProxyScheme::Socks5));
+        assert!(matches!(Proxy::from_url("HTTP://p:1").unwrap().scheme, ProxyScheme::Http));
+        assert!(matches!(Proxy::from_url("HttpS://p:1").unwrap().scheme, ProxyScheme::Https));
+    }
+
+    #[test]
+    fn socks4_is_rejected() {
+        let err = Proxy::from_url("socks4://p:1080").unwrap_err();
+        assert!(err.to_string().contains("\"socks4\""));
+    }
 
     // -----------------------------------------------------------------------
     // Scheme parsing
