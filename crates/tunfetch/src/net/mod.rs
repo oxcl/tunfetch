@@ -11,6 +11,7 @@ pub mod connection;
 pub mod decode;
 pub mod fetch;
 pub mod http_url;
+pub mod pool;
 pub mod redirect;
 pub mod request;
 pub mod request_body;

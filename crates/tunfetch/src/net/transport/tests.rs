@@ -707,3 +707,82 @@ async fn tls_in_tls_upload_over_async_socket_is_fast() {
     // ~4.2 MB of TLS records in at most 64 KiB socket writes.
     assert!(started.get() < 1000, "{} socket writes", started.get());
 }
+
+// ---------------------------------------------------------------------------
+// Connection keys (which idle connections a request may reuse)
+// ---------------------------------------------------------------------------
+
+fn key(proxy: Option<&str>, target: &str) -> ConnectionKey {
+    key_with(proxy, target, TlsSettings::default(), TlsSettings::default())
+}
+
+fn key_with(proxy: Option<&str>, target: &str, tls: TlsSettings, proxy_tls: TlsSettings) -> ConnectionKey {
+    let target = Target::from_uri(&target.parse().unwrap()).unwrap();
+    opts(proxy, tls, proxy_tls).connection_key(&target)
+}
+
+fn insecure() -> TlsSettings {
+    TlsSettings { reject_unauthorized: false, ..TlsSettings::default() }
+}
+
+#[test]
+fn direct_keys_are_per_origin() {
+    assert_eq!(key(None, "http://a.test/x"), key(None, "http://a.test/y"));
+    assert_ne!(key(None, "http://a.test/"), key(None, "http://b.test/"));
+    assert_ne!(key(None, "http://a.test/"), key(None, "http://a.test:8080/"));
+    assert_ne!(key(None, "http://a.test/"), key(None, "https://a.test:80/"));
+}
+
+#[test]
+fn tls_settings_are_part_of_https_keys() {
+    assert_ne!(
+        key_with(None, "https://a.test/", TlsSettings::default(), TlsSettings::default()),
+        key_with(None, "https://a.test/", insecure(), TlsSettings::default()),
+    );
+}
+
+#[test]
+fn absolute_form_keys_are_per_proxy_not_per_target() {
+    // A plain-http target through an http(s) proxy is sent in absolute form,
+    // so one proxy connection serves every target.
+    assert_eq!(key(Some("http://p.test:3128"), "http://a.test/"), key(Some("http://p.test:3128"), "http://b.test/"));
+    assert_eq!(
+        key(Some("https://p.test:3129"), "http://a.test/"),
+        key(Some("https://p.test:3129"), "http://b.test:81/")
+    );
+    assert_ne!(key(Some("http://p.test:3128"), "http://a.test/"), key(Some("http://q.test:3128"), "http://a.test/"));
+    assert_ne!(key(Some("http://p.test:3128"), "http://a.test/"), key(None, "http://a.test/"));
+}
+
+#[test]
+fn tunnel_keys_are_per_proxy_and_target() {
+    for proxy in ["http://p.test:3128", "https://p.test:3129", "socks5://p.test:1080"] {
+        assert_eq!(key(Some(proxy), "https://a.test/x"), key(Some(proxy), "https://a.test/y"), "{proxy}");
+        assert_ne!(key(Some(proxy), "https://a.test/"), key(Some(proxy), "https://b.test/"), "{proxy}");
+    }
+    assert_eq!(key(Some("socks5://p.test:1080"), "http://a.test/"), key(Some("socks5://p.test:1080"), "http://a.test/"));
+    assert_ne!(key(Some("socks5://p.test:1080"), "http://a.test/"), key(Some("socks5://p.test:1080"), "http://b.test/"));
+}
+
+#[test]
+fn proxy_credentials_and_proxy_tls_are_part_of_keys() {
+    assert_ne!(
+        key(Some("http://u:one@p.test:3128"), "https://a.test/"),
+        key(Some("http://u:two@p.test:3128"), "https://a.test/")
+    );
+    assert_ne!(
+        key(Some("http://u:one@p.test:3128"), "http://a.test/"),
+        key(Some("http://u:two@p.test:3128"), "http://a.test/")
+    );
+    assert_ne!(
+        key_with(Some("https://p.test:3129"), "http://a.test/", TlsSettings::default(), TlsSettings::default()),
+        key_with(Some("https://p.test:3129"), "http://a.test/", TlsSettings::default(), insecure()),
+    );
+    assert_ne!(key(Some("http://p.test:3128"), "https://a.test/"), key(Some("socks5://p.test:3128"), "https://a.test/"));
+}
+
+#[test]
+fn connection_key_debug_redacts_proxy_password() {
+    let k = key(Some("http://user:secret@p.test:3128"), "https://a.test/");
+    assert!(!format!("{k:?}").contains("secret"));
+}

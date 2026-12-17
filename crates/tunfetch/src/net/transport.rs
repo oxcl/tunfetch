@@ -88,6 +88,44 @@ pub enum RequestForm {
     Absolute,
 }
 
+/// Identifies the connections a request may reuse: two requests with equal
+/// keys can share an idle keep-alive connection.
+///
+/// A plain-http target behind an http(s) proxy is sent in absolute form, so
+/// the connection is to the proxy and serves any target. Otherwise (direct
+/// connections and tunnels) it is specific to the target origin as well.
+/// Settings that do not apply to a connection (TLS settings for a plain-http
+/// hop) are left out so they do not split the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionKey {
+    /// The proxy (with credentials: a tunnel authenticates once, at CONNECT).
+    proxy: Option<Proxy>,
+    proxy_tls: Option<TlsSettings>,
+    /// `None` for absolute-form connections to an http(s) proxy.
+    target: Option<Target>,
+    tls: Option<TlsSettings>,
+}
+
+impl TransportOptions {
+    pub fn connection_key(&self, target: &Target) -> ConnectionKey {
+        let proxy_tls = match &self.proxy {
+            Some(proxy) if proxy.scheme == ProxyScheme::Https => Some(self.proxy_tls.clone()),
+            _ => None,
+        };
+        let absolute_form = matches!(
+            &self.proxy,
+            Some(proxy) if matches!(proxy.scheme, ProxyScheme::Http | ProxyScheme::Https)
+        ) && target.scheme == Scheme::Http;
+        let tls = (target.scheme == Scheme::Https).then(|| self.tls.clone());
+        ConnectionKey {
+            proxy: self.proxy.clone(),
+            proxy_tls,
+            target: (!absolute_form).then(|| target.clone()),
+            tls,
+        }
+    }
+}
+
 /// Everything that decides how a connection is made (`proxy`, `tls`, `proxyTls`).
 #[derive(Debug, Clone, Default)]
 pub struct TransportOptions {
@@ -204,6 +242,31 @@ pub fn socket_hostname(host: &str) -> String {
     }
 }
 
+/// The incoming request (Workers I/O context) the calling code runs on
+/// behalf of. Workers refuse I/O on an object created for another request,
+/// and touching another request's socket can break it for its owner, so
+/// sockets and pooled connections remember their scope.
+///
+/// Backed by an `AbortSignal` created in the scope: its `aborted` getter
+/// throws synchronously when read from any other request (verified in
+/// workerd), without affecting the signal.
+pub struct JsScope(web_sys::AbortSignal);
+
+impl JsScope {
+    /// The scope of the code running now.
+    pub fn current() -> std::io::Result<Self> {
+        let controller = web_sys::AbortController::new()
+            .map_err(|_| std::io::Error::other("could not create an AbortController"))?;
+        Ok(JsScope(controller.signal()))
+    }
+}
+
+impl super::pool::Scope for JsScope {
+    fn is_current(&self) -> bool {
+        js_sys::Reflect::get(&self.0, &wasm_bindgen::JsValue::from_str("aborted")).is_ok()
+    }
+}
+
 impl Dialer for SocketDialer {
     async fn dial(&self, host: &str, port: u16) -> std::io::Result<BoxIo> {
         let to_io = |e: worker::Error| std::io::Error::new(std::io::ErrorKind::Other, e.to_string());
@@ -212,7 +275,7 @@ impl Dialer for SocketDialer {
             .map_err(to_io)?;
         // Close the socket when hyper drops the io (worker sockets are not
         // closed on drop otherwise).
-        let socket = CloseOnDrop(Some(socket));
+        let socket = CloseOnDrop(Some(socket), JsScope::current()?);
         // Surface connection failures here instead of on the first read/write.
         socket.0.as_ref().expect("socket present").opened().await.map_err(to_io)?;
         // Socket writes complete asynchronously; buffer so the layers above
@@ -221,8 +284,10 @@ impl Dialer for SocketDialer {
     }
 }
 
-/// Closes the worker socket when dropped.
-struct CloseOnDrop(Option<Socket>);
+/// Closes the worker socket when dropped (from its own request; a socket
+/// dropped elsewhere, e.g. an expired pooled connection of a finished
+/// request, is left to the runtime).
+struct CloseOnDrop(Option<Socket>, JsScope);
 
 impl CloseOnDrop {
     fn socket(&mut self) -> Pin<&mut Socket> {
@@ -232,7 +297,9 @@ impl CloseOnDrop {
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        if let Some(mut socket) = self.0.take() {
+        use super::pool::Scope;
+        let Some(mut socket) = self.0.take() else { return };
+        if self.1.is_current() {
             crate::net::rt::spawn_local(async move {
                 let _ = socket.close().await;
             });

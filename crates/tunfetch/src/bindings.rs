@@ -14,6 +14,7 @@
 
 
 use std::pin::Pin;
+use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -29,7 +30,8 @@ use crate::net::fetch::{fetch, FetchError, FetchResponse};
 use crate::net::proxy::Proxy;
 use crate::net::request::FetchRequest;
 use crate::net::request_body::RequestBody;
-use crate::net::transport::{open_connection, TransportOptions};
+use crate::net::pool::{Pool, PoolConfig, Reuse, Scope};
+use crate::net::transport::{open_connection, JsScope, TransportOptions};
 use crate::tls_opts::parse_tls_settings;
 
 /// Message of a JS error value (TypeError from option parsing) as a string.
@@ -49,7 +51,8 @@ pub async fn tunfetch_core(opts: JsValue) -> Result<JsValue, JsValue> {
         Some((abort, listener)) => (Some(abort), listener),
         None => (None, None),
     };
-    let connector = SocketConnector { transport: options.transport };
+    let scope = JsScope::current().ok().map(|scope| Rc::new(scope) as Rc<dyn Scope>);
+    let connector = SocketConnector { transport: options.transport, scope };
 
     match fetch(&connector, options.request, abort).await {
         Ok(response) => Ok(response_to_js(response, options.signal, listener)),
@@ -339,11 +342,27 @@ fn response_to_js(
 
 struct SocketConnector {
     transport: TransportOptions,
+    /// The incoming request this call runs on behalf of (`None`: no reuse).
+    scope: Option<Rc<dyn Scope>>,
+}
+
+thread_local! {
+    /// Idle keep-alive connections, per isolate. Each is only handed out to
+    /// calls made on behalf of the incoming request that opened it.
+    static POOL: Rc<Pool> = Rc::new(Pool::new(PoolConfig::default()));
 }
 
 impl Connector for SocketConnector {
     async fn connect(&self, target: &Target) -> Result<Connection, String> {
         establish_connection(target, &self.transport).await
+    }
+
+    fn reuse(&self, target: &Target) -> Option<Reuse> {
+        Some(Reuse {
+            pool: POOL.with(Rc::clone),
+            key: self.transport.connection_key(target),
+            scope: self.scope.clone()?,
+        })
     }
 }
 

@@ -41,6 +41,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::connection::{Connection, Connector, RequestForm, Target};
+use super::pool::tests::TestScope;
+use super::pool::{Pool, PoolConfig, Reuse};
+use super::transport::TransportOptions;
 
 /// A request as received by the mock server.
 #[derive(Debug, Clone)]
@@ -130,6 +133,8 @@ pub struct MockConnector {
     pub fail_with: Option<String>,
     /// When false the server reads request heads only (bodies stay unread).
     pub read_bodies: bool,
+    /// Keep-alive pool and the request context calls are made in.
+    reuse: Option<(Rc<Pool>, Rc<TestScope>)>,
 }
 
 impl MockConnector {
@@ -141,7 +146,26 @@ impl MockConnector {
             proxy_authorization: None,
             fail_with: None,
             read_bodies: true,
+            reuse: None,
         }
+    }
+
+    /// Reuse connections (from a fresh pool), all calls in one context.
+    pub fn with_pool(mut self) -> Self {
+        let pool = Rc::new(Pool::new(PoolConfig::default()));
+        self.reuse = Some((pool, TestScope::current()));
+        self
+    }
+
+    /// The same server and pool, used from another request context (this
+    /// connector's context is no longer current).
+    pub fn in_new_scope(&self) -> Self {
+        let mut other = self.clone();
+        if let Some((pool, scope)) = &self.reuse {
+            scope.0.set(false);
+            other.reuse = Some((pool.clone(), TestScope::current()));
+        }
+        other
     }
 
     pub fn requests(&self) -> Vec<RecordedRequest> {
@@ -180,6 +204,14 @@ impl MockConnector {
 }
 
 impl Connector for MockConnector {
+    fn reuse(&self, target: &Target) -> Option<Reuse> {
+        let (pool, scope) = self.reuse.as_ref()?;
+        // Absolute-form connections go to a (pretend) proxy.
+        let proxy = (self.form == RequestForm::Absolute).then(|| crate::net::Proxy::from_url("http://proxy.test:3128").unwrap());
+        let key = TransportOptions { proxy, ..TransportOptions::default() }.connection_key(target);
+        Some(Reuse { pool: pool.clone(), key, scope: scope.clone() })
+    }
+
     async fn connect(&self, target: &Target) -> Result<Connection, String> {
         if let Some(err) = &self.fail_with {
             return Err(err.clone());

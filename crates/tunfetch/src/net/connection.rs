@@ -11,6 +11,7 @@
 use std::future::Future;
 
 use super::http_url::HttpUrl;
+use super::pool::Reuse;
 
 pub use super::transport::{Connection, Io, RequestForm, Scheme, Target};
 
@@ -35,10 +36,17 @@ impl Connection {
     }
 }
 
-/// Opens connections for the fetch core. Called once per request hop
-/// (redirects open a new connection with the same proxy/TLS settings).
+/// Opens connections for the fetch core: once per request hop (redirects
+/// connect with the same proxy/TLS settings) unless an idle keep-alive
+/// connection can be reused.
 pub trait Connector {
     fn connect(&self, target: &Target) -> impl Future<Output = Result<Connection, String>>;
+
+    /// Where connections to `target` may be reused from (and returned to).
+    /// `None`: every hop gets a fresh connection, closed after the exchange.
+    fn reuse(&self, _target: &Target) -> Option<Reuse> {
+        None
+    }
 }
 
 #[cfg(test)]

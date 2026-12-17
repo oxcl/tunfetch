@@ -5,16 +5,26 @@
 //! converts [`FetchResponse`] into a JS `Response`; unit tests use in-memory
 //! connections.
 
+use std::cell::Cell;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
+use futures_channel::oneshot;
+use http_body::Body;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::body::{abortable, connection_guard, Abort, ResponseBody};
-use super::connection::{Connector, Target};
+use super::body::{abortable, Abort, ConnectionGuard, Release, ResponseBody};
+use super::connection::{Connector, Io, Target};
 use super::decode::ContentDecoder;
+use super::pool::{KillSwitch, Pool, PooledConn, Reuse, Scope};
 use super::redirect::{next_action, RedirectAction, RedirectError};
 use super::request::{build_http_request, latin1_string, FetchRequest, RequestError};
-use super::request_body::{BodyStreamError, OutgoingBody};
+use super::request_body::{BodyProgress, BodyStreamError, OutgoingBody};
 use super::rt::spawn_local;
+use super::transport::TransportOptions;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FetchError {
@@ -58,15 +68,21 @@ pub struct FetchResponse {
 /// One received response, before redirect processing.
 struct Hop {
     response: http::Response<Incoming>,
-    guard: super::body::ConnectionGuard,
+    guard: ConnectionGuard,
 }
+
+/// Largest redirect body read to keep its connection for the next hop.
+const MAX_DRAINED_REDIRECT_BODY: u64 = 64 * 1024;
 
 /// Perform `req`, following redirects according to its redirect mode.
 ///
-/// Every hop gets a fresh connection from `connector` (so proxy/TLS settings
-/// apply to each hop). If `abort` fires before the response head arrives the
-/// in-flight connection is dropped and `FetchError::Aborted` returned; if it
-/// fires later, the response body fails with `BodyError::Aborted`.
+/// Every hop uses an idle connection from the connector's keep-alive pool
+/// when one is available (see [`Connector::reuse`]), or opens a fresh one
+/// (so proxy/TLS settings apply to each hop). A connection is offered back
+/// for reuse only once its response body was read to the end. If `abort`
+/// fires before the response head arrives the in-flight connection is
+/// closed and `FetchError::Aborted` returned; if it fires later, the
+/// response body fails with `BodyError::Aborted`.
 pub async fn fetch<C: Connector>(
     connector: &C,
     req: FetchRequest,
@@ -94,7 +110,7 @@ async fn fetch_following_redirects<C: Connector>(
         match next_action(&req, hop.response.status(), location.as_deref(), redirects)? {
             RedirectAction::Return => return Ok(into_fetch_response(hop, &req, redirects > 0, abort.as_ref())),
             RedirectAction::Follow(next) => {
-                drop(hop); // discard the redirect body and close its connection
+                discard_redirect(hop).await;
                 redirects += 1;
                 req = next;
             }
@@ -102,48 +118,259 @@ async fn fetch_following_redirects<C: Connector>(
     }
 }
 
-/// Open a connection, send one request and wait for the response head.
+/// Read a small redirect body so its connection can carry the next hop (or
+/// a later request); anything else closes the connection.
+async fn discard_redirect(hop: Hop) {
+    let Hop { response, guard } = hop;
+    let declared = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let mut body = response.into_body();
+    if !body.is_end_stream() && !declared.is_some_and(|n| n <= MAX_DRAINED_REDIRECT_BODY) {
+        return;
+    }
+    loop {
+        match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            None => return guard.complete(),
+            Some(Ok(_)) => {}
+            Some(Err(_)) => return,
+        }
+    }
+}
+
+/// Send one request (on a reused or fresh connection) and wait for the
+/// response head.
 async fn send_once<C: Connector>(
     connector: &C,
     req: &FetchRequest,
     abort: Option<&Abort>,
 ) -> Result<Hop, FetchError> {
     let target = Target::from_url(&req.url);
+    let reuse = connector.reuse(&target);
     // A stream body can be sent once; redirects that would resend it are
     // rejected before we get here.
-    let body = req.body.outgoing().ok_or(FetchError::Redirect(RedirectError::OneTimeBody))?;
-    let connection = connector.connect(&target).await.map_err(FetchError::Connect)?;
+    let one_time = || FetchError::Redirect(RedirectError::OneTimeBody);
+    let mut body = Some(req.body.outgoing().ok_or_else(one_time)?);
+    // A request a closed connection handed back unsent.
+    let mut unsent: Option<http::Request<OutgoingBody>> = None;
+    let mut use_pool = true;
 
-    let http_request = build_http_request(req, connection.request_form, connection.proxy_authorization.as_deref(), body)
-        .map_err(|e| FetchError::Http(e.to_string()))?;
+    loop {
+        let idle = match (&reuse, use_pool) {
+            (Some(reuse), true) => reuse.pool.checkout(&reuse.key),
+            _ => None,
+        };
+        let mut conn = match idle {
+            Some(conn) => conn,
+            None => open(connector, &target, reuse.as_ref()).await?,
+        };
+        let request = match unsent.take() {
+            Some(request) => request,
+            None => {
+                let body = match body.take() {
+                    Some(body) => body,
+                    None => req.body.outgoing().ok_or_else(one_time)?,
+                };
+                build_http_request(req, conn.request_form, conn.proxy_authorization.as_deref(), body)
+                    .map_err(|e| FetchError::Http(e.to_string()))?
+            }
+        };
+        let request_body = request.body().progress();
+        let written_before = conn.written.get();
+        let watching = watch_abort(abort, &conn.kill);
 
-    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        match conn.sender.try_send_request(request).await {
+            Ok(response) => {
+                let exchange = Exchange {
+                    conn,
+                    pool: reuse.as_ref().map(|r| r.pool.clone()),
+                    request_body,
+                    _watching: watching,
+                };
+                return Ok(Hop { response, guard: ConnectionGuard::new(exchange) });
+            }
+            Err(mut err) => {
+                let returned = err.take_message();
+                let error = err.into_error();
+                // A reused connection may have been closed by the server
+                // while idle: retry on a fresh connection when that is safe.
+                if conn.reused {
+                    use_pool = false;
+                    if let Some(request) = returned {
+                        unsent = Some(request);
+                        continue;
+                    }
+                    let nothing_sent = conn.written.get() == written_before;
+                    let replayable = !req.body.is_stream();
+                    if replayable && is_stale_connection(&error) && (nothing_sent || is_idempotent(&req.method)) {
+                        continue;
+                    }
+                }
+                return Err(exchange_error(&error));
+            }
+        }
+    }
+}
+
+/// Open a fresh connection and start driving it in the background.
+async fn open<C: Connector>(connector: &C, target: &Target, reuse: Option<&Reuse>) -> Result<PooledConn, FetchError> {
+    let connection = connector.connect(target).await.map_err(FetchError::Connect)?;
+    let written = Rc::new(Cell::new(0));
+    let io = CountingIo { inner: connection.io, written: written.clone() };
+
+    let (sender, conn) = hyper::client::conn::http1::Builder::new()
         .title_case_headers(true)
-        .handshake::<_, OutgoingBody>(TokioIo::new(connection.io))
+        .handshake::<_, OutgoingBody>(TokioIo::new(io))
         .await
         .map_err(|e| FetchError::Http(e.to_string()))?;
 
-    // Drive the connection in the background until it finishes, the guard is
-    // dropped (response/body discarded) or the request is aborted. Dropping
-    // `conn` drops the io, which closes the socket.
-    let (guard, guard_dropped) = connection_guard();
-    let aborted = abort.map(|a| a.fired());
+    // Drive the connection until it ends or is killed (the connection was
+    // dropped: body discarded, aborted, evicted from the pool). Ending the
+    // task drops the io, which closes the socket. The kill switch is polled
+    // first so nothing more is read or written once it fires.
+    let (kill, killed) = KillSwitch::new();
     spawn_local(async move {
-        let conn = std::pin::pin!(conn);
-        let stop = std::pin::pin!(async move {
-            match aborted {
-                Some(aborted) => {
-                    futures_util::future::select(std::pin::pin!(guard_dropped), std::pin::pin!(aborted)).await;
-                }
-                None => guard_dropped.await,
-            }
-        });
-        let _ = futures_util::future::select(conn, stop).await;
+        let _ = futures_util::future::select(killed, conn).await;
     });
 
-    let response = sender.send_request(http_request).await.map_err(|e| exchange_error(&e))?;
+    let (key, scope) = match reuse {
+        Some(reuse) => (reuse.key.clone(), reuse.scope.clone()),
+        None => (TransportOptions::default().connection_key(target), Rc::new(NoScope) as Rc<dyn Scope>),
+    };
+    Ok(PooledConn {
+        sender,
+        key,
+        scope,
+        request_form: connection.request_form,
+        proxy_authorization: connection.proxy_authorization,
+        written,
+        kill,
+        reused: false,
+    })
+}
 
-    Ok(Hop { response, guard })
+/// Scope of connections that are never pooled.
+struct NoScope;
+
+impl Scope for NoScope {
+    fn is_current(&self) -> bool {
+        false
+    }
+}
+
+/// Close the connection if `abort` fires during this exchange (even while
+/// nobody reads the response body, e.g. while an upload is still running).
+/// The watch ends when the returned sender is dropped.
+fn watch_abort(abort: Option<&Abort>, kill: &KillSwitch) -> Option<oneshot::Sender<()>> {
+    let fired = abort?.fired();
+    let (done, ended) = oneshot::channel::<()>();
+    let kill = kill.clone();
+    spawn_local(async move {
+        let fired = std::pin::pin!(fired);
+        if let futures_util::future::Either::Left(_) = futures_util::future::select(fired, ended).await {
+            kill.kill();
+        }
+    });
+    Some(done)
+}
+
+/// One request/response on a connection. Dropped: the connection closes.
+/// Completed (response body read to the end): offered back to the pool.
+struct Exchange {
+    conn: PooledConn,
+    pool: Option<Rc<Pool>>,
+    request_body: Rc<BodyProgress>,
+    _watching: Option<oneshot::Sender<()>>,
+}
+
+impl Release for Exchange {
+    fn reuse(self: Box<Self>) {
+        let Exchange { conn, pool, request_body, _watching } = *self;
+        drop(_watching);
+        // An upload the server answered early would have to be finished
+        // before the connection can carry another request.
+        if let (Some(pool), true) = (pool, request_body.is_complete()) {
+            pool.put(conn);
+        }
+    }
+}
+
+fn is_idempotent(method: &http::Method) -> bool {
+    use http::Method;
+    [Method::GET, Method::HEAD, Method::OPTIONS, Method::TRACE, Method::PUT, Method::DELETE].contains(method)
+}
+
+/// Whether `e` looks like a keep-alive connection the server had closed.
+fn is_stale_connection(e: &hyper::Error) -> bool {
+    use std::error::Error;
+    if e.is_incomplete_message() || e.is_closed() || e.is_canceled() {
+        return true;
+    }
+    let mut source = e.source();
+    while let Some(err) = source {
+        if err.downcast_ref::<BodyStreamError>().is_some() {
+            return false;
+        }
+        if err.downcast_ref::<std::io::Error>().is_some() {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Counts the bytes the HTTP layer writes (to tell whether a failed request
+/// may already have reached the server).
+struct CountingIo {
+    inner: Box<dyn Io>,
+    written: Rc<Cell<u64>>,
+}
+
+impl CountingIo {
+    fn count(&self, n: usize) {
+        self.written.set(self.written.get() + n as u64);
+    }
+}
+
+impl AsyncRead for CountingIo {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for CountingIo {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+            self.count(n);
+        }
+        result
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = result {
+            self.count(n);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Map a failed exchange to a `FetchError`: request body failures keep their
@@ -185,7 +412,11 @@ fn into_fetch_response(hop: Hop, req: &FetchRequest, redirected: bool, abort: Op
 
     let null_body = req.method == http::Method::HEAD || is_null_body_status(status.as_u16());
     let body = if null_body {
-        None // dropping body + guard closes the connection
+        // Nothing to read: the connection is done with this exchange.
+        if response.body().is_end_stream() {
+            guard.complete();
+        }
+        None
     } else {
         let decoder = ContentDecoder::for_headers(response.headers());
         Some(ResponseBody::new(response.into_body(), decoder, Some(guard), abort))
@@ -869,6 +1100,348 @@ mod tests {
             req.redirect = crate::net::request::RedirectMode::Manual;
             let res = fetch(&c, req, None).await.unwrap();
             assert_eq!(res.status, 307);
+        });
+    }
+
+    // --- keep-alive (connection reuse) -----------------------------------
+
+    use crate::net::test_utils::keep_alive;
+    use std::cell::RefCell;
+
+    const KA_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+    async fn get_text(c: &MockConnector, url: &str) -> String {
+        let res = fetch(c, request("GET", url, &[], None, "follow"), None).await.unwrap();
+        text(res).await.unwrap()
+    }
+
+    /// Let connection tasks run (return connections to the pool etc.).
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn conns(c: &MockConnector) -> Vec<usize> {
+        c.requests().iter().map(|r| r.conn).collect()
+    }
+
+    #[test]
+    fn sequential_requests_reuse_the_connection() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            for _ in 0..3 {
+                assert_eq!(get_text(&c, "http://a.com/x").await, "ok");
+                settle().await;
+            }
+            assert_eq!(c.connects(), 1);
+            assert_eq!(conns(&c), [0, 0, 0]);
+        });
+    }
+
+    #[test]
+    fn without_a_pool_every_request_gets_a_connection() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK));
+            for _ in 0..2 {
+                get_text(&c, "http://a.com/x").await;
+                settle().await;
+            }
+            assert_eq!(c.connects(), 2);
+            c.wait_closed(2).await;
+        });
+    }
+
+    #[test]
+    fn chunked_and_compressed_bodies_release_the_connection_when_read() {
+        run(async {
+            let gz = gzip(b"compressed");
+            let c = MockConnector::new(move |r| {
+                if r.request_line().contains("/gzip") {
+                    let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gz.len()).into_bytes();
+                    raw.extend_from_slice(&gz);
+                    MockReply::KeepAlive(raw)
+                } else {
+                    keep_alive("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+                }
+            })
+            .with_pool();
+            assert_eq!(get_text(&c, "http://a.com/chunked").await, "ok");
+            settle().await;
+            assert_eq!(get_text(&c, "http://a.com/gzip").await, "compressed");
+            settle().await;
+            assert_eq!(get_text(&c, "http://a.com/chunked").await, "ok");
+            assert_eq!(c.connects(), 1);
+        });
+    }
+
+    #[test]
+    fn null_body_responses_release_the_connection() {
+        run(async {
+            let c = MockConnector::new(|r| {
+                if r.request_line().starts_with("HEAD") {
+                    keep_alive("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                } else {
+                    keep_alive("HTTP/1.1 204 No Content\r\n\r\n")
+                }
+            })
+            .with_pool();
+            let res = fetch(&c, request("HEAD", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert!(res.body.is_none());
+            drop(res);
+            settle().await;
+            let res = fetch(&c, request("DELETE", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert_eq!(res.status, 204);
+            drop(res);
+            settle().await;
+            fetch(&c, request("HEAD", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert_eq!(c.connects(), 1);
+        });
+    }
+
+    #[test]
+    fn concurrent_requests_use_separate_connections() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            let a = fetch(&c, request("GET", "http://a.com/1", &[], None, "follow"), None).await.unwrap();
+            let b = fetch(&c, request("GET", "http://a.com/2", &[], None, "follow"), None).await.unwrap();
+            assert_eq!(c.connects(), 2);
+            // interleaved reads
+            assert_eq!(text(b).await.unwrap(), "ok");
+            assert_eq!(text(a).await.unwrap(), "ok");
+            settle().await;
+            get_text(&c, "http://a.com/3").await;
+            settle().await;
+            get_text(&c, "http://a.com/4").await;
+            assert_eq!(c.connects(), 2, "both connections were reusable");
+        });
+    }
+
+    #[test]
+    fn partially_read_body_closes_the_connection() {
+        run(async {
+            let c = MockConnector::new(|_| {
+                MockReply::KeepAlive(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n".to_vec())
+            })
+            .with_pool();
+            let res = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            let mut body = res.body.unwrap();
+            assert_eq!(&body.next().await.unwrap().unwrap()[..], b"one");
+            drop(body); // cancelled mid-body
+            c.wait_closed(1).await;
+            let _ = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    #[test]
+    fn unread_body_closes_the_connection() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            let res = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            drop(res);
+            c.wait_closed(1).await;
+            get_text(&c, "http://a.com/").await;
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    #[test]
+    fn aborted_response_closes_the_connection() {
+        run(async {
+            let c = MockConnector::new(|_| {
+                MockReply::KeepAlive(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n".to_vec())
+            })
+            .with_pool();
+            let (trigger, abort) = Abort::new();
+            let res = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), Some(abort)).await.unwrap();
+            trigger.fire();
+            assert_eq!(text(res).await.unwrap_err(), BodyError::Aborted);
+            c.wait_closed(1).await;
+            let _ = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    #[test]
+    fn connection_close_response_is_not_reused() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")).with_pool();
+            get_text(&c, "http://a.com/").await;
+            c.wait_closed(1).await;
+            get_text(&c, "http://a.com/").await;
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    #[test]
+    fn http_1_0_response_is_not_reused() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok")).with_pool();
+            get_text(&c, "http://a.com/").await;
+            c.wait_closed(1).await;
+            get_text(&c, "http://a.com/").await;
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    #[test]
+    fn failed_body_closes_the_connection() {
+        run(async {
+            // gzip header promises data that never decodes
+            let c = MockConnector::new(|_| {
+                keep_alive("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nnotgz")
+            })
+            .with_pool();
+            let res = fetch(&c, request("GET", "http://a.com/", &[], None, "follow"), None).await.unwrap();
+            assert!(text(res).await.is_err());
+            c.wait_closed(1).await;
+            assert_eq!(c.connects(), 1);
+        });
+    }
+
+    #[test]
+    fn redirect_to_the_same_origin_reuses_the_connection() {
+        run(async {
+            let c = MockConnector::new(|r| {
+                if r.request_line().contains("/start") {
+                    keep_alive("HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 5\r\n\r\nmoved")
+                } else {
+                    keep_alive(KA_OK)
+                }
+            })
+            .with_pool();
+            assert_eq!(get_text(&c, "http://a.com/start").await, "ok");
+            assert_eq!(conns(&c), [0, 0]);
+        });
+    }
+
+    #[test]
+    fn redirect_to_another_origin_uses_its_own_connection() {
+        run(async {
+            let c = MockConnector::new(|r| {
+                if r.request_line().contains("/start") {
+                    keep_alive("HTTP/1.1 302 Found\r\nLocation: http://b.com/final\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    keep_alive(KA_OK)
+                }
+            })
+            .with_pool();
+            assert_eq!(get_text(&c, "http://a.com/start").await, "ok");
+            settle().await;
+            assert_eq!(get_text(&c, "http://a.com/start").await, "ok");
+            assert_eq!(c.connects(), 2, "one connection per origin, both reused");
+            assert_eq!(conns(&c), [0, 1, 0, 1]);
+        });
+    }
+
+    #[test]
+    fn origins_do_not_share_connections() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            get_text(&c, "http://a.com/").await;
+            settle().await;
+            get_text(&c, "http://b.com/").await;
+            settle().await;
+            get_text(&c, "https://a.com:80/").await;
+            assert_eq!(c.connects(), 3);
+        });
+    }
+
+    #[test]
+    fn connections_of_another_request_context_are_not_used() {
+        run(async {
+            let c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            get_text(&c, "http://a.com/").await;
+            settle().await;
+            let other = c.in_new_scope();
+            get_text(&other, "http://a.com/").await;
+            assert_eq!(c.connects(), 2);
+        });
+    }
+
+    /// The server closes each connection after its first response, without
+    /// saying so (the race a keep-alive client has to handle).
+    fn closes_after_first_response() -> MockConnector {
+        let seen = Rc::new(RefCell::new(std::collections::HashSet::new()));
+        MockConnector::new(move |r| {
+            if seen.borrow_mut().insert(r.conn) {
+                keep_alive(KA_OK)
+            } else {
+                MockReply::Close
+            }
+        })
+        .with_pool()
+    }
+
+    #[test]
+    fn idempotent_request_is_retried_when_a_reused_connection_was_closed() {
+        run(async {
+            let c = closes_after_first_response();
+            get_text(&c, "http://a.com/").await;
+            settle().await;
+            for method in ["GET", "PUT", "DELETE"] {
+                let res = fetch(&c, request(method, "http://a.com/", &[], Some(b"x"), "follow"), None).await;
+                assert_eq!(res.unwrap().status, 200, "{method}");
+                settle().await;
+            }
+            assert_eq!(c.connects(), 4);
+        });
+    }
+
+    #[test]
+    fn post_is_not_retried_after_it_was_written() {
+        run(async {
+            let c = closes_after_first_response();
+            get_text(&c, "http://a.com/").await;
+            settle().await;
+            let res = fetch(&c, request("POST", "http://a.com/", &[], Some(b"x"), "follow"), None).await;
+            assert!(matches!(res, Err(FetchError::Http(_))), "{:?}", res.err());
+            assert_eq!(c.connects(), 1);
+        });
+    }
+
+    #[test]
+    fn stream_body_is_not_retried_after_it_was_written() {
+        run(async {
+            let c = closes_after_first_response();
+            get_text(&c, "http://a.com/").await;
+            settle().await;
+            let body = RequestBody::stream(chunks(vec![Ok(b"payload")]), None);
+            let res = fetch(&c, stream_request("PUT", "http://a.com/", body), None).await;
+            assert!(res.is_err());
+            assert_eq!(c.connects(), 1);
+        });
+    }
+
+    #[test]
+    fn closed_idle_connection_is_skipped_without_sending() {
+        run(async {
+            // The server closes idle connections right after responding.
+            let c = MockConnector::new(|_| reply(KA_OK)).with_pool();
+            get_text(&c, "http://a.com/").await;
+            c.wait_closed(1).await;
+            settle().await;
+            let body = RequestBody::stream(chunks(vec![Ok(b"payload")]), None);
+            let res = fetch(&c, stream_request("POST", "http://a.com/", body), None).await.unwrap();
+            assert_eq!(res.status, 200);
+            assert_eq!(c.connects(), 2);
+            assert_eq!(c.requests()[1].body, b"payload");
+        });
+    }
+
+    #[test]
+    fn upload_that_got_an_early_response_is_not_reused() {
+        run(async {
+            // The server answers before reading the (never ending) body.
+            let mut c = MockConnector::new(|_| keep_alive(KA_OK)).with_pool();
+            c.read_bodies = false;
+            let source = chunks(vec![Ok(b"first")]).chain(futures_util::stream::pending());
+            let res = fetch(&c, stream_request("POST", "http://a.com/up", RequestBody::stream(source, None)), None)
+                .await
+                .unwrap();
+            assert_eq!(text(res).await.unwrap(), "ok");
+            c.wait_closed(1).await;
         });
     }
 }

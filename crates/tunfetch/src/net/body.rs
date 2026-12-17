@@ -83,14 +83,45 @@ pub async fn abortable<F: Future>(future: F, abort: Option<&Abort>) -> Result<F:
 // Connection guard
 // ---------------------------------------------------------------------------
 
-/// Keeps a connection open while alive; see [`connection_guard`].
-#[derive(Debug)]
-pub struct ConnectionGuard(#[allow(dead_code)] oneshot::Sender<()>);
+/// What happens to a connection once its response has been read.
+pub trait Release {
+    /// The response body was read to its end: the connection may carry
+    /// another request. (Dropping without calling this closes it.)
+    fn reuse(self: Box<Self>);
+}
 
-/// Create a guard and a future that resolves when the guard is dropped.
+/// Keeps a connection open while alive; dropping it closes the connection,
+/// [`complete`](ConnectionGuard::complete) offers it for reuse.
+pub struct ConnectionGuard(Box<dyn Release>);
+
+impl ConnectionGuard {
+    pub fn new(release: impl Release + 'static) -> Self {
+        ConnectionGuard(Box::new(release))
+    }
+
+    /// The exchange finished cleanly.
+    pub fn complete(self) {
+        self.0.reuse();
+    }
+}
+
+impl std::fmt::Debug for ConnectionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionGuard")
+    }
+}
+
+struct CloseOnRelease(#[allow(dead_code)] oneshot::Sender<()>);
+
+impl Release for CloseOnRelease {
+    fn reuse(self: Box<Self>) {}
+}
+
+/// Create a guard (never reused) and a future that resolves when the guard
+/// is dropped or completed.
 pub fn connection_guard() -> (ConnectionGuard, impl Future<Output = ()> + 'static) {
     let (tx, rx) = oneshot::channel::<()>();
-    (ConnectionGuard(tx), rx.map(|_| ()))
+    (ConnectionGuard::new(CloseOnRelease(tx)), rx.map(|_| ()))
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +163,14 @@ impl<B> ResponseBody<B> {
         }
     }
 
+    /// The body ended cleanly: hand the connection back for reuse.
+    fn finish(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.complete();
+        }
+        self.release();
+    }
+
     /// Drop the underlying body and connection.
     fn release(&mut self) {
         self.inner = None;
@@ -169,13 +208,18 @@ where
                     Err(e) => return this.fail(e.into()),
                     Ok(Some(chunk)) => return Poll::Ready(Some(Ok(chunk))),
                     Ok(None) if decoder.is_done() => {
-                        this.release();
+                        // Reusable only if nothing is left of the body.
+                        match this.inner.as_mut().map(|inner| Pin::new(inner).poll_frame(cx)) {
+                            None | Some(Poll::Ready(None)) => this.finish(),
+                            _ => this.release(),
+                        }
                         return Poll::Ready(None);
                     }
                     Ok(None) => {} // needs more input
                 }
             }
             let Some(inner) = this.inner.as_mut() else {
+                this.release();
                 return Poll::Ready(None);
             };
             match Pin::new(inner).poll_frame(cx) {
@@ -192,9 +236,14 @@ where
                     }
                 }
                 Poll::Ready(None) => match this.decoder.as_mut() {
-                    Some(decoder) => decoder.finish_input(),
+                    Some(decoder) => {
+                        decoder.finish_input();
+                        // The body is fully read; keep the connection only
+                        // if the decoder also ends cleanly.
+                        this.inner = None;
+                    }
                     None => {
-                        this.release();
+                        this.finish();
                         return Poll::Ready(None);
                     }
                 },
@@ -405,5 +454,97 @@ mod tests {
         drop(trigger);
         assert!(!abort.is_aborted());
         assert_eq!(abortable(async { 1 }, Some(&abort)).await, Ok(1));
+    }
+
+    // --- connection reuse ------------------------------------------------
+
+    struct Recorder(Rc<Cell<&'static str>>);
+
+    impl Release for Recorder {
+        fn reuse(self: Box<Self>) {
+            self.0.set("reused");
+        }
+    }
+
+    impl Drop for Recorder {
+        fn drop(&mut self) {
+            if self.0.get() == "open" {
+                self.0.set("closed");
+            }
+        }
+    }
+
+    fn recorder() -> (ConnectionGuard, Rc<Cell<&'static str>>) {
+        let state = Rc::new(Cell::new("open"));
+        (ConnectionGuard::new(Recorder(state.clone())), state)
+    }
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[tokio::test]
+    async fn fully_read_body_offers_the_connection_for_reuse() {
+        let (guard, state) = recorder();
+        let b = ResponseBody::new(body(vec![Ok(b"ab"), Ok(b"cd")]), None, Some(guard), None);
+        assert_eq!(collect(b).await.unwrap(), b"abcd");
+        assert_eq!(state.get(), "reused");
+    }
+
+    #[tokio::test]
+    async fn fully_decoded_body_offers_the_connection_for_reuse() {
+        let (guard, state) = recorder();
+        let compressed = gzip(b"hello");
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(&compressed)]), decoder, Some(guard), None);
+        assert_eq!(collect(b).await.unwrap(), b"hello");
+        assert_eq!(state.get(), "reused");
+    }
+
+    #[tokio::test]
+    async fn partially_read_body_closes_the_connection() {
+        let (guard, state) = recorder();
+        let mut b = ResponseBody::new(body(vec![Ok(b"ab"), Ok(b"cd")]), None, Some(guard), None);
+        b.next().await.unwrap().unwrap();
+        drop(b);
+        assert_eq!(state.get(), "closed");
+    }
+
+    #[tokio::test]
+    async fn failed_body_closes_the_connection() {
+        let (guard, state) = recorder();
+        let b = ResponseBody::new(body(vec![Ok(b"a"), Err("reset")]), None, Some(guard), None);
+        assert!(collect(b).await.is_err());
+        assert_eq!(state.get(), "closed");
+    }
+
+    #[tokio::test]
+    async fn undecodable_body_closes_the_connection() {
+        let (guard, state) = recorder();
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(b"not gzip at all")]), decoder, Some(guard), None);
+        assert!(collect(b).await.is_err());
+        assert_eq!(state.get(), "closed");
+    }
+
+    #[tokio::test]
+    async fn body_with_data_after_the_compressed_stream_closes_the_connection() {
+        let (guard, state) = recorder();
+        let mut compressed = gzip(b"hello");
+        compressed.extend_from_slice(b"");
+        let decoder = ContentDecoder::for_content_encoding(std::iter::once(&b"gzip"[..]));
+        let b = ResponseBody::new(body(vec![Ok(&compressed), Ok(b"trailing junk")]), decoder, Some(guard), None);
+        let _ = collect(b).await;
+        assert_eq!(state.get(), "closed");
+    }
+
+    #[tokio::test]
+    async fn aborted_body_closes_the_connection() {
+        let (guard, state) = recorder();
+        let (trigger, abort) = Abort::new();
+        let mut b = ResponseBody::new(body(vec![Ok(b"a"), Ok(b"b")]), None, Some(guard), Some(&abort));
+        b.next().await.unwrap().unwrap();
+        trigger.fire();
+        assert_eq!(b.next().await.unwrap().unwrap_err(), BodyError::Aborted);
+        assert_eq!(state.get(), "closed");
     }
 }
