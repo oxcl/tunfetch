@@ -105,12 +105,6 @@ time than native `fetch()`. Measured on Cloudflare with a real proxy:
 That fits comfortably in the Workers Paid plan, but it is more than the Free plan's 10 ms limit for
 most HTTPS requests.
 
-## 📋 Requirements
-
-* Cloudflare Workers (or `wrangler dev` / workerd locally). No compatibility flags are needed.
-* The package adds about 600 KB (gzip) to your Worker, which fits the Free plan's size limit, but
-  see the CPU note above: the Workers Paid plan is recommended for HTTPS through a proxy.
-
 ## ⚙️ How it works
 
 Workers can open raw TCP connections (`cloudflare:sockets`), but the runtime's TLS cannot be layered
