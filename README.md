@@ -38,6 +38,9 @@ used everywhere unconditionally.
 Like `fetch()`, there is no built-in timeout; pass a signal, e.g.
 `tunfetch(url, { proxy, signal: AbortSignal.timeout(10_000) })`.
 
+More runnable [examples](https://github.com/oxcl/tunfetch/tree/main/examples): a streaming gateway,
+proxy fallback, custom certificate authorities and scraping with `HTMLRewriter`.
+
 ### 🔌 Supported proxy schemes
 
 | Scheme | Example | Default port | Notes |

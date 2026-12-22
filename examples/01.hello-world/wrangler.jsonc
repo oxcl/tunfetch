@@ -1,5 +1,5 @@
 {
-  "name": "tunfetch-hello-world",
+  "name": "tunfetch-example-hello-world",
   "main": "src/index.js",
   "compatibility_date": "2026-07-01"
 }

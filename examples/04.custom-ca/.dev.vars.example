@@ -1,0 +1,5 @@
+PROXY_URL="https://user:pass@proxy.internal.example:8443"
+INTERNAL_URL="https://service.internal.example/health"
+# PEM certificates; in .dev.vars write line breaks as \n
+INTERNAL_CA_PEM="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
+PROXY_CA_PEM="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"

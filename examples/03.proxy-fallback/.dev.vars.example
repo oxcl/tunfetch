@@ -1,0 +1,1 @@
+PROXY_LIST="socks5://user:pass@proxy-a.example.com:1080,http://user:pass@proxy-b.example.com:8080"

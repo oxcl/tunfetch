@@ -1,12 +1,13 @@
 {
-  "name": "tunfetch-hello-world",
+  "name": "tunfetch-example-hello-world",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev"
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "tunfetch-wasm": "file:../../crates/tunfetch/pkg"
+    "tunfetch-wasm": "^0.4.0"
   },
   "devDependencies": {
     "wrangler": "^4"

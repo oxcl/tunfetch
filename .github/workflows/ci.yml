@@ -58,3 +58,29 @@ jobs:
       # Starts httpbin, squid and gost containers through testcontainers.
       - name: Integration tests
         run: npm run test:integration
+
+  # The examples install the published package from npm, exactly as a user would, and must
+  # still bundle. (This does not test the working tree; the `test` job does.)
+  examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        example:
+          - 01.hello-world
+          - 02.forward-requests
+          - 03.proxy-fallback
+          - 04.custom-ca
+          - 05.scrape-title
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        working-directory: examples/${{ matrix.example }}
+        run: npm install
+      - name: Bundle
+        working-directory: examples/${{ matrix.example }}
+        run: npx wrangler deploy --dry-run --outdir out

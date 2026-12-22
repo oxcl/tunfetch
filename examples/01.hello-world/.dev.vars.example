@@ -1,0 +1,1 @@
+PROXY_URL="socks5://user:pass@proxy.example.com:1080"
