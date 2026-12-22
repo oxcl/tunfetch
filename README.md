@@ -64,49 +64,46 @@ TypeScript types are included.
 
 ## 🧭 Behaviour compared to `fetch()`
 
-`tunfetch` is tested against the native Workers `fetch()` (in workerd) for everyday use: request
-inputs, header forms, body types (string, `ArrayBuffer`, typed arrays, `Blob`, `FormData`,
-`URLSearchParams`, streams), redirects (`follow`/`manual`, 301/302/303/307/308 method and body
-rules, `Authorization` dropped on cross-origin redirects, `response.redirected`/`response.url`),
-response bodies (streaming, `HEAD`/204/304), multiple `Set-Cookie` headers, automatic `gzip`/`br`
-decoding (like Workers, `deflate` is passed through), `AbortSignal` and errors (`TypeError`).
+tunfetch is built to act like the Workers `fetch()`, and its behaviour was compared side by side
+with it in workerd.
 
-Request bodies are streamed like native `fetch()` does: a `ReadableStream` body is sent with
-`Transfer-Encoding: chunked` as it is read, only as fast as the connection accepts it, so large
-uploads don't have to fit in memory; buffered bodies (strings, `ArrayBuffer`, `Blob`, `FormData`,
-...) and forwarded requests with a `Content-Length` keep it. A stream can only be sent once, so a
-redirect that would resend it (301, 302, 307, 308) rejects with a `TypeError`, while a 303 turns
-into a `GET` without body; buffered bodies are resent on 307/308. Aborting during an upload cancels
-the body stream with the abort reason.
+**Works the same**
 
-Differences when a proxy (or `tls`) is used:
+* **Inputs:** strings, `URL`, `Request`, every header form.
+* **Bodies:** strings, `ArrayBuffer`, typed arrays, `Blob`, `FormData`, `URLSearchParams`, streams.
+  Streams are uploaded as they are read, so big uploads never have to fit in memory.
+* **Redirects:** `follow` and `manual`, the 301/302/303/307/308 method and body rules,
+  `Authorization` dropped on cross-origin hops, `response.url` and `response.redirected`.
+* **Responses:** streamed bodies, `HEAD`/204/304, repeated `Set-Cookie`, `gzip` and `br` decoded
+  (`deflate` is passed through, like Workers).
+* **Errors:** `AbortSignal` support, and a `TypeError` for network failures.
 
-* HTTP/1.1 only.
-* Connections are kept alive and reused, but only within one incoming request: `tunfetch()` calls
-  made while handling the same request (one after another or at the same time), and redirect hops
-  to the same origin, share idle connections to the same origin through the same proxy. Workers do
-  not allow a connection to be used on behalf of another request, so each incoming request opens
-  its own. A connection is reused once its response body has been read to the end; at most 6 idle
-  connections per origin are kept, for up to 30 seconds.
-* A request body that errors while being sent makes the request reject with a `TypeError`
-  (workerd's `fetch()` sends what it got as if it were the whole body). Streams the runtime knows
-  the length of (`FixedLengthStream`, `blob.stream()`) are sent chunked rather than with a
-  `Content-Length`, and a `Request` input whose body is such a stream, without a `Content-Length`
-  header, is read into memory before sending.
-* `redirect: "error"` follows the Fetch spec (workerd's own `fetch()` rejects every request in
-  this mode, and so does `tunfetch` without `proxy`/`tls`, since it delegates).
-* Workers-specific `cf` options and the Cloudflare cache don't apply to proxied requests.
-* A proxy that refuses a `CONNECT` tunnel (e.g. `407`) makes the request reject with a `TypeError`;
-  for plain `http://` targets through an HTTP proxy, the proxy's response (e.g. `407`) is returned.
-* Non-ASCII hostnames in a redirect `Location` are rejected.
-* CPU cost: TLS runs inside WebAssembly instead of in the runtime, so requests through a proxy use
-  more CPU time than native `fetch()`. Measured on Cloudflare (`wrangler tail` CPU time, real proxy):
-  plain HTTP through a proxy ≈ 25 ms; an HTTPS request through a proxy ≈ 15–100 ms, depending on
-  whether the isolate is warm and can resume a cached TLS session (as low as ~3 ms when it can);
-  a 5 MB HTTPS download ≈ 230–340 ms. TLS client configs and sessions are cached per isolate, and
-  X25519 / ChaCha20-Poly1305 are preferred because they are the fastest choices without hardware
-  crypto. This fits easily in the Workers Paid plan limits but exceeds the Free plan's 10 ms CPU
-  budget for most HTTPS requests.
+**Differences**
+
+| | tunfetch (with `proxy` or `tls`) |
+| --- | --- |
+| HTTP version | HTTP/1.1 only. |
+| Connection reuse | Within one incoming request only. Workers don't let one request use another's connections. |
+| `redirect: "error"` | Works as the Fetch spec says. Workers' own `fetch()` rejects every request in this mode. |
+| Stream body that fails mid-upload | Rejects with a `TypeError`. Workers sends what it had as if it were complete. |
+| Stream body on a redirect | 301/302/307/308 reject with a `TypeError` (the stream can't be sent twice), like Workers. 303 becomes a `GET`. |
+| Streams of known length (`FixedLengthStream`, `blob.stream()`) | Sent chunked, not with `Content-Length`. |
+| Proxy refuses the tunnel (e.g. `407`) | Rejects with a `TypeError`. For `http://` targets through an HTTP proxy, the proxy's response is returned. |
+| `cf` options and the Cloudflare cache | Don't apply to proxied requests. |
+| Non-ASCII hostname in a redirect `Location` | Rejected. |
+
+**CPU cost.** TLS runs in WebAssembly instead of in the runtime, so proxied requests use more CPU
+time than native `fetch()`. Measured on Cloudflare with a real proxy:
+
+| Request through a proxy | CPU time |
+| --- | --- |
+| Native `fetch()`, for comparison | ≈ 3 ms |
+| Plain HTTP | ≈ 25 ms |
+| HTTPS | 15–100 ms (as low as ≈ 3 ms when a cached TLS session can be resumed) |
+| 5 MB HTTPS download | 230–340 ms |
+
+That fits comfortably in the Workers Paid plan, but it is more than the Free plan's 10 ms limit for
+most HTTPS requests.
 
 ## 📋 Requirements
 
