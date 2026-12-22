@@ -114,22 +114,6 @@ Mozilla root store ([webpki-roots](https://github.com/rustls/webpki-roots)), and
 [hyper](https://hyper.rs/). A thin JavaScript wrapper normalises the arguments through the
 standard `Request` class and builds a standard `Response` with a streaming body.
 
-## 🛠️ Development
-
-The core logic lives in `crates/tunfetch` and is wasm independent and unit tested natively; a thin
-binding layer exposes it to JavaScript.
-
-```sh
-./crates/tunfetch/build.sh   # build the npm package into crates/tunfetch/pkg (don't use wasm-pack directly)
-npm run test:unit            # cargo test
-npm run test:integration     # end-to-end tests in workerd (needs a running Docker daemon)
-```
-
-The integration suite starts its own containers (httpbin, squid and gost), runs every HTTP test
-for each mode (direct, HTTP proxy, HTTPS proxy, SOCKS5 proxy, each with `http://` and `https://`
-targets) and compares behaviour with the native `fetch()`. `TUNFETCH_BENCH=1` runs only
-the TLS cost benchmarks in `tests/integration/bench` instead.
-
 ## 📄 License
 
 [MIT](./LICENSE)
