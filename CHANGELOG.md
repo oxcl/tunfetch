@@ -3,6 +3,13 @@
 All notable changes to `tunfetch-wasm` are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 0.4.1 - 2026-12-25
+
+### Changed
+
+- Documentation only: shorter README (behaviour differences as lists and tables, no requirements
+  or development sections) and links to the new examples. No code changes.
+
 ## 0.4.0 - 2026-12-17
 
 ### Added
