@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tunfetch: fetch() through a proxy, for Cloudflare Workers</title>
+<meta name="description" content="A drop-in fetch() for Cloudflare Workers that supports HTTP, HTTPS and SOCKS5 proxies. Rust and WebAssembly, MIT licensed.">
+<meta name="theme-color" content="#0f1530">
+<link rel="canonical" href="https://oxcl.github.io/tunfetch/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://oxcl.github.io/tunfetch/">
+<meta property="og:title" content="tunfetch: fetch() through a proxy">
+<meta property="og:description" content="A drop-in fetch() for Cloudflare Workers that supports HTTP, HTTPS and SOCKS5 proxies.">
+<meta property="og:image" content="https://oxcl.github.io/tunfetch/og.jpg">
+<meta property="og:image:alt" content="A lit road tunnel entering a snowy mountain at dusk, with the words: fetch() through a proxy">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/overpass-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<canvas id="scene" aria-hidden="true"></canvas>
+
+<header>
+  <a class="name" href="#top">tunfetch</a>
+  <nav aria-label="Project">
+    <a href="https://github.com/oxcl/tunfetch">GitHub</a>
+    <a href="https://www.npmjs.com/package/tunfetch-wasm">npm</a>
+  </nav>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top" data-z="-7" data-x=".36" data-y="-.2">
+  <div class="text">
+    <h1><code>fetch()</code> through<br>a proxy</h1>
+    <p class="lead">Cloudflare Workers can’t send a request through a proxy. tunfetch is a drop-in <code>fetch()</code> that can, over HTTP, HTTPS or SOCKS5.</p>
+    <div class="install">
+      <code>npm install tunfetch-wasm</code>
+      <button type="button" data-copy="npm install tunfetch-wasm">Copy</button>
+    </div>
+  </div>
+</section>
+
+<section class="route" data-z="11" data-x="0" data-y=".06" aria-labelledby="route-title">
+  <div class="text wide">
+    <h2 id="route-title">Choose your route</h2>
+    <p>The proxy and the site decide what gets wrapped in what. Change either one to see what tunfetch builds for that request.</p>
+  </div>
+  <div class="panel">
+    <form id="route">
+      <fieldset>
+        <legend>Your proxy</legend>
+        <label><input type="radio" name="proxy" value="http"><span>http://</span></label>
+        <label><input type="radio" name="proxy" value="https"><span>https://</span></label>
+        <label><input type="radio" name="proxy" value="socks5" checked><span>socks5://</span></label>
+      </fieldset>
+      <fieldset>
+        <legend>The site</legend>
+        <label><input type="radio" name="site" value="https" checked><span>https://</span></label>
+        <label><input type="radio" name="site" value="http"><span>http://</span></label>
+      </fieldset>
+    </form>
+    <pre id="code" tabindex="0" aria-label="Example code"><code><span class="k">const</span> res = <span class="k">await</span> tunfetch(<span class="s">"https://example.com/"</span>, {
+  proxy: <span class="s">"socks5://user:pass@proxy.example.net:1080"</span>,
+});</code></pre>
+    <div class="stations" aria-hidden="true"><span>Your Worker</span><span>Proxy</span><span>Site</span></div>
+    <ol class="pipes" id="pipes" aria-label="Layers of the connection, outermost first">
+      <li><span class="pipe a">TCP</span><span class="pipe b dim">TCP, opened by the proxy</span></li>
+      <li><span class="pipe a amber">SOCKS5 tunnel</span></li>
+      <li><span class="pipe ab ice">TLS to the site</span></li>
+      <li><span class="pipe ab paper">HTTP request</span></li>
+    </ol>
+    <dl id="facts" aria-live="polite">
+      <div><dt>The proxy can read</dt><dd id="fact-proxy">Only the address, example.com:443. The rest is encrypted.</dd></div>
+      <div><dt>Your proxy password travels</dt><dd id="fact-password">Unencrypted, as SOCKS5 sends it.</dd></div>
+      <div><dt>The site sees</dt><dd>The proxy’s IP address, not Cloudflare’s.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section data-z="29" data-x=".3" data-y=".02" aria-labelledby="tls-title">
+  <div class="text">
+    <h2 id="tls-title">It brings its own TLS</h2>
+    <p>Workers can open a raw TCP socket, and they can turn on TLS for it. But that TLS only works on a fresh connection. Once you’ve asked a proxy for a tunnel, it’s too late.</p>
+    <p>So tunfetch carries everything it needs: <a href="https://github.com/rustls/rustls">rustls</a> for encryption, Mozilla’s list of trusted certificates, and <a href="https://hyper.rs/">hyper</a> for HTTP. It’s all Rust, compiled to WebAssembly.</p>
+  </div>
+</section>
+
+<section class="right" data-z="48" data-x="-.3" data-y=".02" aria-labelledby="same-title">
+  <div class="text">
+    <h2 id="same-title">It acts like the <code>fetch()</code> you know</h2>
+    <p>About 2,200 integration tests run against real proxy servers. Many send the same request through Cloudflare’s <code>fetch()</code> and through tunfetch, then compare the answers.</p>
+    <h3>What works the same</h3>
+    <ul>
+      <li>Every kind of input, header and body</li>
+      <li>Streaming uploads and downloads</li>
+      <li>Redirects, down to which headers they drop</li>
+      <li><code>AbortSignal</code>, gzip and brotli</li>
+    </ul>
+    <h3>What’s different</h3>
+    <ul>
+      <li>HTTP/1.1 only</li>
+      <li>Connections are reused within one incoming request, not across them</li>
+      <li>Cloudflare’s cache and <code>cf</code> options don’t apply</li>
+    </ul>
+  </div>
+</section>
+
+<section data-z="65" data-x=".3" data-y=".02" aria-labelledby="cost-title">
+  <div class="text">
+    <h2 id="cost-title">The toll is CPU time</h2>
+    <p>Encrypting in WebAssembly is more work than letting the platform do it. These were measured on Cloudflare, through a real proxy.</p>
+    <table>
+      <thead><tr><th scope="col">Request</th><th scope="col">CPU time</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Native <code>fetch()</code>, no proxy</th><td><i style="--from:0;--to:3"></i>3 ms</td></tr>
+        <tr><th scope="row">HTTP</th><td><i style="--from:0;--to:25"></i>25 ms</td></tr>
+        <tr><th scope="row">HTTPS</th><td><i style="--from:15;--to:100"></i>15–100 ms</td></tr>
+        <tr><th scope="row">HTTPS, 5 MB download</th><td><i style="--from:230;--to:340"></i>230–340 ms</td></tr>
+      </tbody>
+    </table>
+    <p>That fits the Workers Paid plan. The Free plan stops at 10 ms, which most HTTPS requests will pass. It also adds about 600 KB, gzipped, to your Worker.</p>
+    <p>Leave out the <code>proxy</code> option and tunfetch simply calls the native <code>fetch()</code>.</p>
+  </div>
+</section>
+
+<div class="gap" data-z="77.5" data-x="0" data-y="0"></div>
+
+<section class="out" data-z="81" data-x="0" data-y="-.3" aria-labelledby="out-title">
+  <div class="text">
+    <h2 id="out-title">Out the other side</h2>
+    <p class="lead">Install it, add your proxy, and the rest of your code stays as it is.</p>
+    <div class="install">
+      <code>npm install tunfetch-wasm</code>
+      <button type="button" data-copy="npm install tunfetch-wasm">Copy</button>
+    </div>
+    <ul class="links">
+      <li><a href="https://github.com/oxcl/tunfetch#readme">Documentation</a></li>
+      <li><a href="https://github.com/oxcl/tunfetch/tree/main/examples">Examples</a></li>
+      <li><a href="https://github.com/oxcl/tunfetch/issues">Report a problem</a></li>
+    </ul>
+  </div>
+  <footer>MIT licensed. Built mostly with Claude.</footer>
+</section>
+</main>
+
+<div class="exit" id="exit" aria-hidden="true"><span>← <b id="behind">0</b> m</span><span><b id="ahead">0</b> m →</span></div>
+<p class="sr" role="status" id="status"></p>
+</body>
+</html>

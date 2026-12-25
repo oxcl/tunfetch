@@ -5,6 +5,8 @@
 Workers' built-in `fetch()` cannot use a proxy. `tunfetch` takes the same arguments and returns a
 standard `Response`; it also accepts a `proxy` option, and `tls` options for custom CAs.
 
+**[Website](https://oxcl.github.io/tunfetch/)** · **[Examples](https://github.com/oxcl/tunfetch/tree/main/examples)**
+
 ## 📦 Install
 
 ```sh
