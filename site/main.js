@@ -1,5 +1,9 @@
 import { createTunnel, LENGTH } from './tunnel.js';
 
+const text = JSON.parse(document.getElementById('strings').textContent);
+// Right-to-left pages put the words on the right, so the scene is mirrored
+const side = document.dir === 'rtl' ? -1 : 1;
+
 /* Scroll position to camera position */
 
 const still = matchMedia('(prefers-reduced-motion: reduce)');
@@ -35,7 +39,7 @@ function measure() {
       to: first ? view * 0.15 : Math.max(top - view * 0.3, top + box.height - view * 0.8),
       z: +z,
       // On a narrow screen the text sits above the scene, not beside it
-      x: narrow ? 0 : +x,
+      x: narrow ? 0 : +x * side,
       y: narrow && first ? -0.3 : narrow && out ? -0.4 : +y,
     };
   });
@@ -149,34 +153,28 @@ function plan(proxy, site) {
   const secure = site === 'https';
   // Without a tunnel, the proxy receives the request and passes it on
   const forwarded = !secure && proxy !== 'socks5';
-  const rows = [[['a', 'TCP'], ['b dim', 'TCP, opened by the proxy']]];
-  if (proxy === 'https') rows.push([['a ice', 'TLS to the proxy']]);
-  if (proxy === 'socks5') rows.push([['a amber', 'SOCKS5 tunnel']]);
-  else if (secure) rows.push([['a amber', 'CONNECT tunnel']]);
-  if (secure) rows.push([['ab ice', 'TLS to the site']]);
+  const rows = [[['a', 'TCP'], ['b dim', text.tcpByProxy]]];
+  if (proxy === 'https') rows.push([['a ice', text.tlsToProxy]]);
+  if (proxy === 'socks5') rows.push([['a amber', text.socksTunnel]]);
+  else if (secure) rows.push([['a amber', text.connectTunnel]]);
+  if (secure) rows.push([['ab ice', text.tlsToSite]]);
   rows.push(
     forwarded
-      ? [['a paper', 'HTTP request'], ['b paper', 'Passed on by the proxy']]
-      : [['ab paper', 'HTTP request']],
+      ? [['a paper', text.httpRequest], ['b paper', text.httpForwarded]]
+      : [['ab paper', text.httpRequest]],
   );
   return {
     rows,
-    proxyReads: secure
-      ? 'Only the address, example.com:443. The rest is encrypted.'
-      : 'Everything: the address, headers and body. So can anyone between it and the site.',
+    proxyReads: secure ? text.readsAddress : text.readsAll,
     password:
-      proxy === 'https'
-        ? 'Encrypted, inside the TLS connection to the proxy.'
-        : proxy === 'http'
-          ? 'Unencrypted, in a request header.'
-          : 'Unencrypted, as SOCKS5 sends it.',
+      proxy === 'https' ? text.passwordTls : proxy === 'http' ? text.passwordHttp : text.passwordSocks,
   };
 }
 
-function span(className, text) {
+function span(className, content) {
   const el = document.createElement('span');
   el.className = className;
-  el.textContent = text;
+  el.textContent = content;
   return el;
 }
 
@@ -192,7 +190,7 @@ function show() {
     ...rows.map((row, i) => {
       const li = document.createElement('li');
       li.style.setProperty('--i', i);
-      li.append(...row.map(([kind, text]) => span(`pipe ${kind}`, text)));
+      li.append(...row.map(([kind, label]) => span(`pipe ${kind}`, label)));
       return li;
     }),
   );
@@ -215,21 +213,33 @@ for (const button of document.querySelectorAll('[data-copy]')) {
   button.addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(button.dataset.copy);
-      button.textContent = 'Copied';
-      status.textContent = 'Copied to the clipboard';
+      button.textContent = text.copied;
+      status.textContent = text.copiedStatus;
       send();
     } catch {
       getSelection().selectAllChildren(button.previousElementSibling);
-      button.textContent = 'Selected';
-      status.textContent = 'Could not copy. The command is selected instead.';
+      button.textContent = text.selected;
+      status.textContent = text.copyFailed;
     }
     clearTimeout(timer);
     timer = setTimeout(() => {
-      button.textContent = 'Copy';
+      button.textContent = text.copy;
       status.textContent = '';
     }, 2000);
   });
 }
+
+/* Language menu */
+
+const languages = document.getElementById('languages');
+addEventListener('click', (event) => {
+  if (!languages.contains(event.target)) languages.open = false;
+});
+languages.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  languages.open = false;
+  languages.querySelector('summary').focus();
+});
 
 /* Start */
 

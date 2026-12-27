@@ -11,7 +11,24 @@
   font-display: swap;
 }
 
+/* Loaded only by pages that use these scripts. Chinese, Japanese and Korean use the system's fonts. */
+@font-face {
+  font-family: Overpass;
+  src: url(fonts/overpass-cyrillic-wght-normal.woff2) format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: Vazirmatn;
+  src: url(fonts/vazirmatn-arabic-wght-normal.woff2) format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+200C-200E, U+FB50-FDFF, U+FE70-FEFC;
+}
+
 :root {
+  --sans: Overpass, Vazirmatn, 'Helvetica Neue', Arial, sans-serif;
   --night: #0f1530;
   --soot: #14100c;
   --paper: #fbf3e6;
@@ -30,7 +47,7 @@ html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
 
 /* The gradient is the same journey, for browsers without WebGL */
 body {
-  font: 400 1.125rem/1.55 Overpass, 'Helvetica Neue', Arial, sans-serif;
+  font: 400 1.125rem/1.55 var(--sans);
   color: var(--paper);
   background: var(--night) linear-gradient(#10173a, #3b2c4c 9%, #1c130b 17%, #1c130b 45%, #0c1f33 55%, #1c130b 68%, #1c130b 80%, #a9d3e6 88%, #d9ecec);
 }
@@ -39,6 +56,7 @@ body {
 .webgl #scene { display: block; }
 
 code, pre { font-family: 'Overpass Mono', ui-monospace, Menlo, monospace; }
+code { direction: ltr; unicode-bidi: isolate; }
 a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .2em; }
 a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 2px; }
@@ -52,7 +70,22 @@ header {
   padding: 1.5rem var(--edge);
 }
 .name { font-weight: 800; font-size: 1.375rem; letter-spacing: -.02em; text-decoration: none; }
-nav { display: flex; gap: 1.75rem; }
+nav { display: flex; align-items: baseline; gap: 1.75rem; }
+details { position: relative; z-index: 1; }
+summary { padding: .5rem 0; cursor: pointer; }
+details ul {
+  position: absolute;
+  inset-inline-end: 0;
+  min-width: 10rem;
+  padding: .5rem 0;
+  border-radius: 6px;
+  list-style: none;
+  background: var(--paper);
+  color: #1d1a26;
+}
+nav li a { display: block; padding: .45rem 1.1rem; text-decoration: none; }
+nav li a:hover { background: rgb(29 26 38 / .1); }
+nav li a[aria-current] { font-weight: 700; }
 nav a { padding: .5rem 0; }
 
 section {
@@ -67,7 +100,7 @@ section {
 }
 .text { position: relative; max-width: 34rem; }
 .text > * + * { margin-top: 1.25rem; }
-.right .text { margin-left: auto; }
+.right .text { margin-inline-start: auto; }
 
 /* Dims the tunnel behind the words */
 section:not(.hero, .out) > .text::before {
@@ -87,7 +120,7 @@ h3 { font-size: 1.125rem; font-weight: 700; }
 .text p, .text li { text-wrap: pretty; }
 .lead { font-size: clamp(1.1875rem, 1.7vw, 1.375rem); line-height: 1.45; }
 p code, li code, th code { font-size: .94em; }
-.text ul:not(.links) { padding-left: 1.1rem; }
+.text ul:not(.links) { padding-inline-start: 1.1rem; }
 .text li + li { margin-top: .2rem; }
 
 .hero { justify-content: flex-start; padding-top: clamp(5.75rem, 16vh, 11rem); }
@@ -99,6 +132,7 @@ p code, li code, th code { font-size: .94em; }
   inset: 0;
   background: radial-gradient(60vw 62vh at 12% 38%, rgb(17 20 48 / .72) 40%, transparent);
 }
+[dir=rtl] .hero::before { transform: scaleX(-1); }
 .hero .lead { max-width: 33rem; }
 
 .install {
@@ -118,7 +152,7 @@ button {
   border-radius: 0 6px 6px 0;
   background: none;
   color: inherit;
-  font: 700 1rem/1 Overpass, sans-serif;
+  font: 700 1rem/1 var(--sans);
   cursor: pointer;
 }
 button:hover { background: var(--amber); }
@@ -143,10 +177,15 @@ fieldset span {
   padding: .7rem 1rem .6rem;
   border: 1px solid rgb(251 243 230 / .4);
   margin-left: -1px;
+  direction: ltr;
   font: 500 1rem/1.2 'Overpass Mono', monospace;
 }
 fieldset label:first-of-type span { border-radius: 6px 0 0 6px; margin-left: 0; }
 fieldset label:last-of-type span { border-radius: 0 6px 6px 0; }
+/* The labels read left to right, but their order follows the page */
+[dir=rtl] fieldset label span { margin: 0 -1px 0 0; }
+[dir=rtl] fieldset label:first-of-type span { margin: 0; border-radius: 0 6px 6px 0; }
+[dir=rtl] fieldset label:last-of-type span { border-radius: 6px 0 0 6px; }
 fieldset label:hover span { background: rgb(251 243 230 / .1); }
 fieldset input:checked + span { background: var(--amber); border-color: var(--amber); color: #1f1204; }
 fieldset input:focus-visible + span { outline: 3px solid var(--paper); outline-offset: 2px; position: relative; }
@@ -158,7 +197,7 @@ pre { margin-top: 1.75rem; font-size: clamp(.8125rem, 1.5vw, 1rem); line-height:
 .stations { position: relative; height: 1.6rem; margin-top: 2rem; font-weight: 700; }
 .stations span { position: absolute; }
 .stations span:nth-child(2) { left: 50%; transform: translateX(-50%); }
-.stations span:nth-child(3) { right: 0; }
+.stations span:nth-child(3) { inset-inline-end: 0; }
 .pipes {
   list-style: none;
   padding: .75rem 0;
@@ -174,7 +213,6 @@ pre { margin-top: 1.75rem; font-size: clamp(.8125rem, 1.5vw, 1rem); line-height:
   background: #4b4238;
   font-size: 1rem;
   line-height: 1.25;
-  transform-origin: left;
   animation: bore .5s cubic-bezier(.2, .8, .2, 1) backwards;
   animation-delay: calc(var(--i, 0) * 90ms);
 }
@@ -184,6 +222,8 @@ pre { margin-top: 1.75rem; font-size: clamp(.8125rem, 1.5vw, 1rem); line-height:
 .pipe.ice { background: var(--ice); color: #06202f; }
 .pipe.paper { background: var(--paper); color: #1d1a26; }
 @keyframes bore { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+[dir=rtl] .pipe { animation-name: bore-rtl; }
+@keyframes bore-rtl { from { clip-path: inset(0 0 0 100%); } to { clip-path: inset(0); } }
 
 dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.25rem 2rem; margin-top: 1.75rem; }
 dt { font-weight: 700; }
@@ -194,13 +234,13 @@ table { width: 100%; border-collapse: collapse; }
 thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 tbody tr { display: block; }
 tbody tr + tr { margin-top: .9rem; }
-tbody th { display: block; font-weight: 400; text-align: left; line-height: 1.3; }
+tbody th { display: block; font-weight: 400; text-align: start; line-height: 1.3; }
 td { display: flex; align-items: center; gap: .75rem; padding: 0; font-weight: 700; font-variant-numeric: tabular-nums; }
 td { white-space: nowrap; }
 td i {
   flex: none;
   height: .8rem;
-  margin-left: calc(var(--from) / 340 * 64%);
+  margin-inline-start: calc(var(--from) / 340 * 64%);
   width: calc((var(--to) - var(--from)) / 340 * 64%);
   background: var(--amber);
   border-radius: 2px;
@@ -246,7 +286,20 @@ footer { position: absolute; bottom: 2rem; }
 .skip:focus { top: 1rem; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
+/* Tight spacing breaks up joined letters, and tall scripts need more room */
+:lang(ar), :lang(fa) { --leading: 1.3; }
+:lang(zh) { --sans: Overpass, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Noto Sans SC', sans-serif; --leading: 1.18; }
+:lang(ja) { --sans: Overpass, 'Hiragino Sans', 'Yu Gothic', Meiryo, 'Noto Sans CJK JP', 'Noto Sans JP', sans-serif; --leading: 1.18; }
+:lang(ko) { --sans: Overpass, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans CJK KR', 'Noto Sans KR', sans-serif; --leading: 1.18; }
+:is(h1, h2):is(:lang(ar), :lang(fa), :lang(zh), :lang(ja), :lang(ko)) { letter-spacing: 0; line-height: var(--leading); }
+body:is(:lang(ar), :lang(fa), :lang(zh), :lang(ja), :lang(ko)) { line-height: 1.75; }
+:lang(ko) { word-break: keep-all; }
+:lang(ja) { word-break: auto-phrase; }
+/* These headlines are longer */
+h1:is(:lang(de), :lang(es), :lang(ru), :lang(ja), :lang(ar), :lang(fa)) { font-size: clamp(2.75rem, min(6.2vw, 12.5vh), 6.5rem); }
+
 @media (max-width: 50rem) {
+  nav { gap: 1.1rem; }
   body { font-size: 1.0625rem; }
   .hero { padding-top: 6.5rem; }
   .hero .text { max-width: none; }
@@ -269,4 +322,10 @@ footer { position: absolute; bottom: 2rem; }
   html { scroll-behavior: auto; }
   .pipe { animation: none; }
   .exit { transition: none; }
+}
+
+:is(:lang(de), :lang(ru)) .install button { padding-inline: .8rem; }
+@media (max-width: 26rem) {
+  :lang(ru) .install code { padding-inline: .75rem; }
+  :lang(ru) .install button { padding-inline: .55rem; }
 }

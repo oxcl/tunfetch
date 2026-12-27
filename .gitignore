@@ -4,3 +4,4 @@ node_modules
 .wrangler
 pkg/
 .dev.vars
+/site/dist/

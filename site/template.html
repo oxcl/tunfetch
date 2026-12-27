@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="{{lang}}" dir="{{dir}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{title}}</title>
+<meta name="description" content="{{desc}}">
+<meta name="theme-color" content="#0f1530">
+<link rel="canonical" href="{{url}}">
+{{alternates}}
+<meta property="og:type" content="website">
+<meta property="og:url" content="{{url}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{desc}}">
+<meta property="og:image" content="https://oxcl.github.io/tunfetch/og.jpg">
+<meta property="og:image:alt" content="{{ogAlt}}">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="{{root}}icon.svg" type="image/svg+xml">
+<link rel="preload" href="{{root}}fonts/overpass-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{{root}}style.css">
+<script type="module" src="{{root}}main.js"></script>
+<script type="application/json" id="strings">{{strings}}</script>
+</head>
+<body>
+<a class="skip" href="#main">{{skip}}</a>
+<canvas id="scene" aria-hidden="true"></canvas>
+
+<header>
+  <a class="name" href="#top">tunfetch</a>
+  <nav aria-label="{{project}}">
+    <a href="https://github.com/oxcl/tunfetch">GitHub</a>
+    <a href="https://www.npmjs.com/package/tunfetch-wasm">npm</a>
+    <details id="languages">
+      <summary aria-label="{{language}}: {{name}}">{{name}}</summary>
+      <ul>{{languages}}</ul>
+    </details>
+  </nav>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top" data-z="-7" data-x=".36" data-y="-.2">
+  <div class="text">
+    <h1>{{headline}}</h1>
+    <p class="lead">{{lead}}</p>
+    <div class="install" dir="ltr">
+      <code>npm install tunfetch-wasm</code>
+      <button type="button" data-copy="npm install tunfetch-wasm">{{copy}}</button>
+    </div>
+  </div>
+</section>
+
+<section class="route" data-z="11" data-x="0" data-y=".06" aria-labelledby="route-title">
+  <div class="text wide">
+    <h2 id="route-title">{{routeTitle}}</h2>
+    <p>{{routeText}}</p>
+  </div>
+  <div class="panel">
+    <form id="route">
+      <fieldset>
+        <legend>{{yourProxy}}</legend>
+        <label><input type="radio" name="proxy" value="http"><span>http://</span></label>
+        <label><input type="radio" name="proxy" value="https"><span>https://</span></label>
+        <label><input type="radio" name="proxy" value="socks5" checked><span>socks5://</span></label>
+      </fieldset>
+      <fieldset>
+        <legend>{{theSite}}</legend>
+        <label><input type="radio" name="site" value="https" checked><span>https://</span></label>
+        <label><input type="radio" name="site" value="http"><span>http://</span></label>
+      </fieldset>
+    </form>
+    <pre id="code" dir="ltr" tabindex="0" aria-label="{{codeLabel}}"><code><span class="k">const</span> res = <span class="k">await</span> tunfetch(<span class="s">"https://example.com/"</span>, {
+  proxy: <span class="s">"socks5://user:pass@proxy.example.net:1080"</span>,
+});</code></pre>
+    <div class="stations" aria-hidden="true"><span>{{worker}}</span><span>{{proxy}}</span><span>{{site}}</span></div>
+    <ol class="pipes" id="pipes" aria-label="{{layersLabel}}">
+      <li><span class="pipe a">TCP</span><span class="pipe b dim">{{tcpByProxy}}</span></li>
+      <li><span class="pipe a amber">{{socksTunnel}}</span></li>
+      <li><span class="pipe ab ice">{{tlsToSite}}</span></li>
+      <li><span class="pipe ab paper">{{httpRequest}}</span></li>
+    </ol>
+    <dl id="facts" aria-live="polite">
+      <div><dt>{{proxyReads}}</dt><dd id="fact-proxy">{{readsAddress}}</dd></div>
+      <div><dt>{{passwordTravels}}</dt><dd id="fact-password">{{passwordSocks}}</dd></div>
+      <div><dt>{{siteSees}}</dt><dd>{{siteSeesIp}}</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section data-z="29" data-x=".3" data-y=".02" aria-labelledby="tls-title">
+  <div class="text">
+    <h2 id="tls-title">{{tlsTitle}}</h2>
+    <p>{{tlsText1}}</p>
+    <p>{{tlsText2}}</p>
+  </div>
+</section>
+
+<section class="right" data-z="48" data-x="-.3" data-y=".02" aria-labelledby="same-title">
+  <div class="text">
+    <h2 id="same-title">{{sameTitle}}</h2>
+    <p>{{sameText}}</p>
+    <h3>{{sameList}}</h3>
+    <ul>
+      <li>{{same1}}</li>
+      <li>{{same2}}</li>
+      <li>{{same3}}</li>
+      <li>{{same4}}</li>
+    </ul>
+    <h3>{{differentList}}</h3>
+    <ul>
+      <li>{{different1}}</li>
+      <li>{{different2}}</li>
+      <li>{{different3}}</li>
+    </ul>
+  </div>
+</section>
+
+<section data-z="65" data-x=".3" data-y=".02" aria-labelledby="cost-title">
+  <div class="text">
+    <h2 id="cost-title">{{costTitle}}</h2>
+    <p>{{costText}}</p>
+    <table>
+      <thead><tr><th scope="col">{{costRequest}}</th><th scope="col">{{costTime}}</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">{{costNative}}</th><td><i style="--from:0;--to:3"></i><span dir="ltr">3 ms</span></td></tr>
+        <tr><th scope="row">HTTP</th><td><i style="--from:0;--to:25"></i><span dir="ltr">25 ms</span></td></tr>
+        <tr><th scope="row">HTTPS</th><td><i style="--from:15;--to:100"></i><span dir="ltr">15–100 ms</span></td></tr>
+        <tr><th scope="row">{{costDownload}}</th><td><i style="--from:230;--to:340"></i><span dir="ltr">230–340 ms</span></td></tr>
+      </tbody>
+    </table>
+    <p>{{costPlans}}</p>
+    <p>{{costNoProxy}}</p>
+  </div>
+</section>
+
+<div class="gap" data-z="77.5" data-x="0" data-y="0"></div>
+
+<section class="out" data-z="81" data-x="0" data-y="-.3" aria-labelledby="out-title">
+  <div class="text">
+    <h2 id="out-title">{{outTitle}}</h2>
+    <p class="lead">{{outText}}</p>
+    <div class="install" dir="ltr">
+      <code>npm install tunfetch-wasm</code>
+      <button type="button" data-copy="npm install tunfetch-wasm">{{copy}}</button>
+    </div>
+    <ul class="links">
+      <li><a href="{{readme}}">{{docs}}</a></li>
+      <li><a href="https://github.com/oxcl/tunfetch/tree/main/examples">{{examples}}</a></li>
+      <li><a href="https://github.com/oxcl/tunfetch/issues">{{report}}</a></li>
+    </ul>
+  </div>
+  <footer>{{footer}}</footer>
+</section>
+</main>
+
+<div class="exit" id="exit" dir="ltr" aria-hidden="true"><span>← <b id="behind">0</b> m</span><span><b id="ahead">0</b> m →</span></div>
+<p class="sr" role="status" id="status"></p>
+</body>
+</html>
